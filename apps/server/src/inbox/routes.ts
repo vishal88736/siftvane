@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -11,8 +11,6 @@ import type { Mode, TraceStep } from './contracts.js';
 import type { InboxEngine } from './engine.js';
 import { capabilityCounts, threadReplay } from './replay.js';
 import { podScopes } from '../handoffs/service.js';
-import { podCase } from '../handoffs/sample.js';
-import { completeHandoff, extractPodAttachment } from '../handoffs/workflow.js';
 import type { PlatformEvent, PlatformService } from '../platform/service.js';
 
 const equal = (left: string, right: string) =>
@@ -118,30 +116,6 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       reply.header('Cache-Control', 'no-store');
       return inbox.handoffs.mint(id, scopes);
     });
-    router.post('/api/inbox/agent-inboxes/demo', async (request) => {
-      authorizePodOperator(request);
-      inbox.guard();
-      const thread = podCase.threadId + '-' + randomUUID().slice(0, 8);
-      const attachment = await extractPodAttachment(inbox, 'triage', podCase.messageId, thread);
-      const first = await inbox.handoff('triage', {
-        from_inbox_id: 'triage', to_inbox_id: 'executor', thread_id: thread,
-        task_summary: 'Reconcile the duplicate shipping charge on invoice NS-482',
-        structured_payload: { source_message: podCase.messageId, extracted_csv: attachment.text },
-        attachment_ids: [attachment.attachment_id],
-      });
-      if (first.status !== 'DELIVERED') throw new Error('HANDOFF_POST_CONDITION_FAILED');
-      const evidence = await extractPodAttachment(inbox, 'executor', podCase.messageId, thread);
-      const invoice = /^NS-482,Duplicate shipping charge,USD,18\.00$/m.test(evidence.text);
-      if (!invoice) throw new Error('HANDOFF_ARTIFACT_UNVERIFIED');
-      const second = await inbox.handoff('executor', {
-        from_inbox_id: 'executor', to_inbox_id: 'triage', thread_id: thread,
-        task_summary: 'Return the verified reply draft for the credit memo',
-        structured_payload: { draft: 'We confirmed the duplicate shipping charge on NS-482. Please apply the USD 18.00 credit.', evidence: evidence.attachment_id },
-      });
-      if (second.status !== 'DELIVERED') throw new Error('HANDOFF_POST_CONDITION_FAILED');
-      await completeHandoff(inbox, 'executor', String(first.handoff_id));
-      return { thread_id: thread, hops: [first, second] };
-    });
 
     router.get('/api/inbox/connection', async (request) => {
       const status = accounts.status(accounts.session(request.headers.cookie));
@@ -158,11 +132,6 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
     router.get('/api/inbox/runs', async (request) => ({
       runs: inbox.store.runs(selectedMode(request)).map((run) => ({ ...run, changesCount: inbox.store.countChanges(run.id) })),
     }));
-    router.post('/api/inbox/runs', async (request, reply) => {
-      const { wait } = z.object({ wait: z.boolean().optional() }).strict().parse(request.body ?? {});
-      const handle = inbox.start('manual', 'inbox', selectedMode(request));
-      return wait ? { run: await handle.done } : reply.code(202).send({ run: handle.run });
-    });
     router.get('/api/inbox/runs/:id/trace', async (request, reply) => {
       const id = runId(request);
       if (inbox.store.run(id)?.mode !== selectedMode(request)) return reply.code(404).send({ error: 'RUN_NOT_FOUND' });
@@ -200,31 +169,11 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       return { approval: inbox.store.approval(id), run };
     });
 
-    router.get('/api/inbox/calendar', async (request) => inbox.calendar(selectedMode(request)));
-    router.get('/api/inbox/calendar.ics', async (request, reply) => reply
-      .type('text/calendar; charset=utf-8').header('Content-Disposition', 'attachment; filename="siftvane-calendar.ics"')
-      .send(await inbox.ics(selectedMode(request))));
-    router.get('/api/inbox/bills', async (request) => ({ bills: inbox.briefing(undefined, selectedMode(request))!.digest.upcoming_bills_summary }));
-    router.get('/api/inbox/bills.csv', async (request, reply) => {
-      const records = inbox.briefing(undefined, selectedMode(request))!.digest.upcoming_bills_summary;
-      const csv = (value: unknown) => {
-        let text = value === undefined || value === null ? '' : String(value);
-        if (/^\s*[=+@-]/.test(text)) text = "'" + text;
-        return '"' + text.replace(/"/g, '""') + '"';
-      };
-      const columns = ['vendor', 'invoice', 'amount', 'currency', 'due', 'type', 'priceHike', 'duplicateOrSpoofed'];
-      return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="siftvane-bills.csv"')
-        .send([columns.join(','), ...records.map((record) => columns.map((column) => csv(record?.[column])).join(','))].join('\r\n') + '\r\n');
-    });
-
     router.get('/api/inbox/policy', async (request) => ({ mode: selectedMode(request), ...inbox.store.policy(selectedMode(request)) }));
-    router.post('/api/inbox/policy/preview', async (request) => inbox.preview(request.body, selectedMode(request)));
     router.put('/api/inbox/policy', async (request) => {
       const { version, policy } = z.object({ version: z.number().int().min(1), policy: inboxPolicySchema }).parse(request.body);
       return inbox.store.savePolicy(selectedMode(request), version, policy);
     });
-    router.get('/api/inbox/schedule', async (request) => inbox.store.schedule(selectedMode(request)));
-    router.put('/api/inbox/schedule', async (request) => inbox.setSchedule(request.body, selectedMode(request)));
     router.post('/api/inbox/kill-switch', haltControl);
     router.post('/api/kill-switch', haltControl);
 
