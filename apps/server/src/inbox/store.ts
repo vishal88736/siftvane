@@ -11,7 +11,6 @@ import { handoffSchema } from '../handoffs/schema.js';
 import { platformSchema } from '../platform/schema.js';
 import { sandboxPhotos, vendorQuoteReplies, workspaceMessages } from '../sandbox/seed.js';
 
-export const sandboxAddress = 'sandbox';
 const latestSchedule: InboxSchedule = { enabled: false, frequency: 'daily', intervalMinutes: 1440 };
 const ddl = `
 BEGIN IMMEDIATE;
