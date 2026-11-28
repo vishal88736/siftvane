@@ -71,38 +71,16 @@ export const asNumber = (value: string) => {
 };
 export const money = (text: string) => /(-?[0-9]{1,9}(?:\.[0-9]{1,2})?)/.exec(text.replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1'))?.[1];
 
-const currency = String.raw`(?:[$€£₹]|\b(?:USD|EUR|GBP|INR|Rs\.?)\s?)\s?(\d[\d,]*(?:\.\d{1,2})?)`;
-const datePattern = String.raw`(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4})`;
-const freeMail = /^(?:gmail|googlemail|outlook|hotmail|yahoo|icloud|proton|protonmail|live|aol|mail)$/;
-const isoDate = (value: string) => {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  const parsed = Date.parse(value.replace(/(\d)(?:st|nd|rd|th)/, '$1') + ' UTC');
-  return Number.isNaN(parsed) ? value : new Date(parsed).toISOString().slice(0, 10);
-};
-// A field counts when it starts with the name ("due_date"); amounts also match a suffix ("total_amount") but "amount_due" is not a due date.
-const has = (fields: Record<string, Value>, names: string[], suffix = false) => Object.keys(fields).some((field) =>
-  names.some((name) => field === name || field.startsWith(name + '_') || suffix && field.endsWith('_' + name)));
-/**
- * Fills common invoice fields from free text when the email has no "Label: value" for them: the amount near
- * "total/amount/balance/due" (else the first currency amount), a date after "due/pay by", and the vendor from the
- * sender's display name or domain. Inferred values never overwrite labeled ones.
- */
-export function inferMailFields(fields: Record<string, Value>, text: string, from: string) {
-  if (!has(fields, ['amount', 'total', 'price', 'cost', 'balance'], true)) {
-    const near = new RegExp(String.raw`\b(?:total|amount|balance|due|pay)\b[^\d$€£₹\n]{0,30}` + currency, 'i').exec(text) ?? new RegExp(currency, 'i').exec(text);
-    if (near) fields.amount = near[1];
-  }
-  if (!has(fields, ['due', 'deadline', 'pay_by'])) {
-    const due = new RegExp(String.raw`\b(?:due|pay(?:ment)?\s+by|payable\s+by|deadline)\b(?:\s+(?:date|on|by))?\s*[:\-]?\s*` + datePattern, 'i').exec(text);
-    if (due) fields.due_date = isoDate(due[1]);
-  }
-  if (!has(fields, ['vendor', 'merchant', 'company', 'supplier'])) {
-    const display = /^\s*"?([^"<@]{2,60}?)"?\s*</.exec(from)?.[1]?.replace(/\b(?:billing|invoices?|accounts?|payments?|no-?reply|team|support)\b/gi, '').trim();
-    const domain = /@([\w.-]+)/.exec(from)?.[1]?.split('.') ?? [];
-    const label = domain.length >= 2 ? domain[domain.length - 2] : '';
-    const name = display && display.length > 1 ? display : label && !freeMail.test(label) ? label.split(/[-_]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ') : '';
-    if (name) fields.vendor = name;
-  }
+/** A greeting that addresses someone by their email address reads as a bot: "Dear a@b.com," becomes "Dear,"→"Hi,". */
+export const plainGreeting = (text: string) =>
+  text.replace(/^(\s*)(?:hi|hello|dear|hey)\s+[^\s,]+@[^\s,]+\s*,/i, (_match, space: string) => space + 'Hi,');
+
+/** Senders that are machines (no human reads a reply): no-reply and notification addresses, or bulk mail headers. */
+export function automatedSender(from: string, headers?: Record<string, string>) {
+  const local = from.split('@')[0]?.toLowerCase() ?? '';
+  if (/^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|mailer-daemon|postmaster|bounces?|orders?|receipts?|alerts?|updates?|news(?:letter)?s?|marketing|automated|auto-?confirm|billing|invoices?|statements?)(?:[+._-].*)?$/.test(local)) return true;
+  const names = Object.keys(headers ?? {}).map((name) => name.toLowerCase());
+  return names.includes('list-unsubscribe') || /^(?:bulk|list|auto_reply)$/i.test(Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'precedence')?.[1] ?? '');
 }
 
 class PickerRequired extends Error { constructor(readonly uri: string) { super('PHOTOS_PICKER_SELECTION_REQUIRED'); } }
@@ -192,7 +170,9 @@ export class ProgramExecutor {
       business ? 'Facts about the owner\'s business (the ONLY facts you may state about products, prices, hours, policies or links):\n' + business
         : 'No business details are on file: do not state any product facts, prices or policies.',
       'Answer the sender\'s actual question when those facts cover it; otherwise say the team will follow up. Never invent',
-      'details, discounts, deadlines or promises. Plain text, friendly and brief (under 1200 characters), no subject line, no placeholders like [Name].',
+      'details, discounts, refunds, deadlines or promises beyond those facts (no "by Friday" unless a fact says so).',
+      'Greet the sender by first name when their name is known, otherwise just "Hi,"; never use an email address as a name.',
+      'Plain text, friendly and brief (under 1200 characters), no subject line, no placeholders like [Name].',
       'Return JSON only: {"reply": "<text>"}'].filter(Boolean).join('\n'), [row], 'reply', 900);
     const text = typeof (output as { reply?: unknown } | null)?.reply === 'string' ? String((output as { reply: string }).reply) : '';
     const clean = sanitizeText(text, 1800).value.trim();
@@ -480,8 +460,6 @@ export class ProgramExecutor {
             const name = key(match[1]);
             if (name && fields[name] === undefined) fields[name] = match[2].trim();
           }
-          // Offline/recipe fallback only; with a model the AI reads the email itself (ensureFields / extract).
-          if (!this.modelEnabled) inferMailFields(fields, text, message.from);
           // A value that is just a number or an amount of money ("$1,249.99", "612") becomes a number, whatever the field is called.
           for (const name of Object.keys(fields)) {
             const number = typeof fields[name] === 'string' ? asNumber(String(fields[name])) : undefined;
@@ -519,9 +497,9 @@ export class ProgramExecutor {
         for (const item of items) {
           const details = await extractPhotoDetails(adapter, item.id);
           if (details.quarantined) { notes.push('quarantined ' + item.filename); continue; }
-          const fields: Record<string, Value> = { media_item_id: item.id, filename: item.filename, date: details.fields.date ?? '' };
-          for (const [name, value] of Object.entries(details.fields)) if (value !== undefined) fields[name] = value;
-          result.rows.push({ fields });
+          // A photo row is its name, date and text; any field the request needs is read from the text by the AI.
+          result.rows.push({ fields: { media_item_id: item.id, filename: item.filename, date: details.date ?? '', category: item.category ?? '' },
+            text: details.text });
         }
         this.log('photos', 'photos_extract', describeStep(step), `${result.rows.length} photos extracted`);
         break;
@@ -724,13 +702,16 @@ export class ProgramExecutor {
       }
       case 'mail.draft_replies': {
         const source = this.rows(step.from);
+        let automated = 0;
         for (const row of source.rows.filter((entry) => entry.message).slice(0, 10)) {
           const to = address(row.message!.from);
+          // Nobody answers machines: order/shipping notices, receipts, alerts, newsletters and no-reply senders get no draft.
+          if (automatedSender(to, row.message!.headers)) { automated++; continue; }
           const subject = sanitizeText(this.render(step.subject, row), 150).value.replace(/[\r\n]+/g, ' ').replace(/^(?:re:\s*)+/i, 'Re: ').slice(0, 150) || 'Re:';
           const target = 'draft-' + sha256(this.agent.id + ':' + row.message!.id).slice(0, 24);
           if (this.engine.store.sqlite.prepare("SELECT 1 FROM inbox_approvals WHERE json_extract(body,'$.proposed_action.target')=?").get(target)) continue;
           const fallback = sanitizeText(this.render(step.body, row, source), 1800).value;
-          const body = await this.writeReply(row, fallback) ?? fallback;
+          const body = plainGreeting(await this.writeReply(row, fallback) ?? fallback);
           const action: SafeAction = { kind: 'draft', playbook: 'agent_reply', target, sourceId: row.message!.id, threadId: row.message!.threadId,
             effectiveContact: to, version: sha256(canonicalJson({ subject, body, to })), after: { subject, text: body }, requestedTier: 2,
             reason: 'AGENT_REPLY_APPROVAL', confidence: 1 };
@@ -738,6 +719,7 @@ export class ProgramExecutor {
           if (outcome.approvalId) this.pending.push(outcome.approvalId);
           this.log('gmail', 'draft_reply', `${to} · ${subject}`, outcome.approvalId ? 'Waiting in Approval Inbox' : `Blocked by ${outcome.ruleId}`, outcome);
         }
+        if (automated) this.log('gmail', 'draft_reply', `${automated} automated sender(s)`, `Skipped ${automated} automated message(s) (no-reply, notifications, order updates)`, undefined, 'AUTOMATED_SENDER');
         break;
       }
       case 'mail.send': {
