@@ -1,0 +1,12 @@
+import { DatabaseSync } from 'node:sqlite';
+import { sandboxCorpus, writeProfile } from './platform/behavior.js';
+import * as llm from './platform/llmPlanner.js';
+const db = new DatabaseSync('../../data/siftvane.db', { readOnly: true });
+const cfg = { mode: 'llm', provider: 'ollama', model: 'qwen2.5:7b', endpoint: 'http://127.0.0.1:11434', timeoutMs: 180000, rates: { input: 0, output: 0 } };
+const fake = { store: { sqlite: db }, agent: cfg } as never;
+const corpus = sandboxCorpus(fake);
+const t = Date.now();
+const r = await writeProfile(fake, corpus);
+console.log('ms', Date.now() - t, r.by, r.markdown.length);
+console.log(r.markdown.slice(0, 600));
+void llm;

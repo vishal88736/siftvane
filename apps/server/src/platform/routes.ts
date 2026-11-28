@@ -10,6 +10,7 @@ import { recipeComputedSchema, recipeRuleSchema } from './recipes.js';
 import type { MissionRunner } from './runner.js';
 import { services, type PlatformService } from './service.js';
 import type { AiSettings } from './aiSettings.js';
+import { gmailCorpus, sandboxCorpus, writeProfile } from './behavior.js';
 import { agentProviders } from '../inbox/agentConfig.js';
 
 const agentId = z.object({ id: z.string().uuid() });
@@ -53,6 +54,36 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
     router.get('/api/inbox/platform/me', async (request) => {
       const who = viewer(request, accounts, config);
       return { ...platform.profile(who.userId, who.inboxId), signed_in: who.signedIn, halted: inbox.halted() };
+    });
+    // behavior.md: built from the user's own replies (in the background), then theirs to edit.
+    const building = new Set<string>();
+    const buildBehavior = (inboxId: string) => {
+      if (building.has(inboxId)) return;
+      building.add(inboxId);
+      void (async () => {
+        const owner = inboxId === 'sandbox' ? null : accounts.connection(inboxId)?.email;
+        const corpus = inboxId === 'sandbox' || !owner ? sandboxCorpus(inbox) : await gmailCorpus(accounts, inbox, inboxId, owner);
+        const written = await writeProfile(inbox, corpus);
+        platform.setBehaviorProfile(inboxId, written.markdown, { by: written.by, count: corpus.pairs.length });
+      })().catch(() => undefined).finally(() => building.delete(inboxId));
+    };
+    router.get('/api/inbox/platform/behavior', async (request) => {
+      const { inboxId } = viewer(request, accounts, config);
+      const profile = platform.behaviorProfile(inboxId);
+      if (!profile.updated_at && !inbox.halted()) buildBehavior(inboxId);
+      return { ...profile, building: building.has(inboxId) };
+    });
+    router.put('/api/inbox/platform/behavior', async (request) => {
+      const { inboxId } = owner(request);
+      const { markdown } = z.object({ markdown: z.string().max(12_000) }).strict().parse(request.body);
+      inbox.guard();
+      return { ...platform.setBehaviorProfile(inboxId, markdown), building: building.has(inboxId) };
+    });
+    router.post('/api/inbox/platform/behavior/rebuild', async (request) => {
+      const { inboxId } = owner(request);
+      inbox.guard();
+      buildBehavior(inboxId);
+      return { ...platform.behaviorProfile(inboxId), building: true };
     });
     router.get('/api/inbox/platform/ai-provider', async () => {
       if (!ai) throw new Error('AI_SETTINGS_NOT_AVAILABLE');
