@@ -45,6 +45,12 @@ export function registerGoogleAuthRoutes(app: FastifyInstance, accounts: GoogleA
       const flow = accounts.begin('identity', accounts.browser(request.headers.cookie), link ? requireOperator(request) : undefined);
       return reply.header('Set-Cookie', flow.cookie).redirect(flow.url);
     });
+    // One click: sign in and connect Gmail, Calendar, Drive, Docs, Sheets and Photos with a single Google consent.
+    router.get('/api/auth/google/start', async (request, reply) => {
+      z.object({}).strict().parse(request.query);
+      const flow = accounts.begin('all', accounts.browser(request.headers.cookie), accounts.session(request.headers.cookie));
+      return reply.header('Set-Cookie', flow.cookie).redirect(flow.url);
+    });
     router.get('/api/auth/google/connect', async (request, reply) => {
       const query = z.object({ mode: z.enum(['readonly', 'readwrite', 'workspace', 'workspace_edit', 'drive_read']), inboxId: id.optional() }).strict().parse(request.query);
       const flow = accounts.begin(query.mode, accounts.browser(request.headers.cookie), requireOperator(request), query.inboxId);
