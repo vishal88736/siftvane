@@ -157,7 +157,7 @@ export class PlatformService extends EventEmitter {
       built_at: row?.built_at ?? null, updated_at: row?.updated_at ?? null };
   }
 
-  /** Saves a built profile (built set) or the user's own edit (built omitted: keeps how it was first built). */
+  /** Saves a built profile (built set) or the user's own edit (built omitted; marked as theirs so a rebuild asks first). */
   setBehaviorProfile(inboxId: string, markdown: string, built?: { by: 'ai' | 'stats'; count: number }) {
     const body = markdown.replace(/\r\n?/g, '\n').trim().slice(0, 12_000);
     const at = now();
@@ -167,7 +167,7 @@ export class PlatformService extends EventEmitter {
         .run(inboxId, body, built.by, built.count, at, at);
     } else {
       this.store.sqlite.prepare(`INSERT INTO behavior_profiles VALUES (?,?,'user',0,NULL,?) ON CONFLICT(inbox_id) DO UPDATE SET body=excluded.body,
-        updated_at=excluded.updated_at`).run(inboxId, body, at);
+        built_by='user', updated_at=excluded.updated_at`).run(inboxId, body, at);
     }
     return this.behaviorProfile(inboxId);
   }

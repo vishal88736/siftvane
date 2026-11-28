@@ -37,6 +37,16 @@ async function until<T>(read: () => T, done: (value: T) => boolean, ms = 20_000)
   }
 }
 
+async function untilAsync<T>(read: () => Promise<T>, done: (value: T) => boolean, ms = 20_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await read();
+    if (done(value)) return value;
+    if (Date.now() > end) throw new Error('Timed out: ' + JSON.stringify(value).slice(0, 500));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 const createAgent = async (runtime: Runtime, instruction: string) => {
   const response = await runtime.app.inject({ method: 'POST', url: '/api/inbox/platform/agents', payload: { instruction } });
   expect(response.statusCode).toBe(200);
@@ -763,7 +773,7 @@ it('learns behavior.md from the user\'s own replies, lets them edit it, and repl
 async (runtime, prompts) => {
   const read = async () => (await runtime.app.inject({ method: 'GET', url: '/api/inbox/platform/behavior' })).json() as { markdown: string; built_by: string; source_count: number; building: boolean };
   await read();
-  const built = await until(read, (profile) => Boolean(profile.markdown));
+  const built = await untilAsync(read, (profile) => Boolean(profile.markdown));
   // Built from the seeded sent replies (the fake model answers the profile prompt below).
   expect(built).toMatchObject({ built_by: 'ai', source_count: 5 });
   const profilePrompt = prompts.find((prompt) => prompt.startsWith('You are writing a profile'))!;
@@ -780,7 +790,7 @@ async (runtime, prompts) => {
 
 it('without a model, behavior.md is counted from the replies (greeting, sign-off, who gets answers)', () => runtimeTest(async (runtime) => {
   await runtime.app.inject({ method: 'GET', url: '/api/inbox/platform/behavior' });
-  const built = await until(async () => (await runtime.app.inject({ method: 'GET', url: '/api/inbox/platform/behavior' })).json() as { markdown: string; built_by: string },
+  const built = await untilAsync(async () => (await runtime.app.inject({ method: 'GET', url: '/api/inbox/platform/behavior' })).json() as { markdown: string; built_by: string },
     (profile) => Boolean(profile.markdown));
   expect(built.built_by).toBe('stats');
   expect(built.markdown).toContain('"Thanks, / Alex" (5×)');

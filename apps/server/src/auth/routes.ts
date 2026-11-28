@@ -61,7 +61,7 @@ export function registerGoogleAuthRoutes(app: FastifyInstance, accounts: GoogleA
       if (!query.code || query.error) return reply.redirect(new URL('/settings?google=cancelled', config.webOrigin).toString());
       const result = await accounts.complete(query.code, query.state, request.headers.cookie);
       if (result.next) return reply.header('Set-Cookie', result.next.cookie).redirect(result.next.url);
-      if (result.inboxId) inbox.store.policy(`live:${result.inboxId}`);
+      if ('inboxId' in result && result.inboxId) inbox.store.policy(`live:${result.inboxId}`);
       reply.header('Set-Cookie', [cookie(flowCookie, '', 0, accounts.secure), cookie(legacyFlowCookie, '', 0, accounts.secure),
         ...(result.session ? [result.session, cookie(legacySessionCookie, '', 0, accounts.secure)] : [])]);
       return reply.redirect(new URL('/settings?google=connected', config.webOrigin).toString());
