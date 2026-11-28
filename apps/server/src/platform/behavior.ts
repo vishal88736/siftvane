@@ -111,11 +111,15 @@ export async function writeProfile(engine: InboxEngine, corpus: Corpus, signal?:
     'ANSWERED:', ...corpus.pairs.map((entry, index) => JSON.stringify({ index, from: entry.from, subject: entry.subject, asked: entry.asked, reply: entry.reply,
       reply_minutes: entry.minutes })),
     '', 'UNANSWERED:', ...corpus.unanswered.map((entry) => JSON.stringify(entry))].join('\n');
-  try {
-    const output = await callModel(engine.agent, prompt, undefined, 2200, { phase: 'review', cancel: signal }) as { markdown?: unknown };
-    const markdown = typeof output?.markdown === 'string' ? sanitizeText(output.markdown, 6000).value.trim() : '';
-    if (process.env.BEHAVIOR_DEBUG) console.error("behavior out", JSON.stringify(output).slice(0, 300), JSON.stringify(scanPromptInjection(markdown)));
-    if (markdown.length > 80 && !scanPromptInjection(markdown).detected) return { markdown, by: 'ai' };
-  } catch (error) { if (process.env.BEHAVIOR_DEBUG) console.error("behavior", error); }
+  // Small local models sometimes return broken JSON around long Markdown: one retry before the factual fallback.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const output = await callModel(engine.agent, prompt, undefined, 2200, { phase: 'review', cancel: signal }) as { markdown?: unknown };
+      const markdown = typeof output?.markdown === 'string' ? sanitizeText(output.markdown, 6000).value.trim() : '';
+      if (markdown.length > 80 && !scanPromptInjection(markdown).detected) return { markdown, by: 'ai' };
+    } catch (error) {
+      if (signal?.aborted) break;
+    }
+  }
   return { markdown: statsProfile(corpus), by: 'stats' };
 }

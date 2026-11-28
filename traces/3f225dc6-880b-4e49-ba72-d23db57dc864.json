@@ -1,0 +1,359 @@
+{
+  "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+  "steps": [
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:1",
+      "stage": "TRIGGER",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:03.120Z",
+      "detail": {
+        "trigger": "agent:f259e794-16bb-4dfa-a6a4-efd27b63d06a",
+        "mailbox_mode": "sandbox",
+        "agent_mode": "llm",
+        "policy_version": 1
+      },
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 0,
+        "tokens": 0,
+        "usd": 0
+      },
+      "step_hash": "96488e346445b38b228c0233da122112bd7434c2f55d7bef04dbf5005f41b8f7"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:2",
+      "stage": "PLAN",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:03.123Z",
+      "detail": {
+        "agent_id": "f259e794-16bb-4dfa-a6a4-efd27b63d06a",
+        "agent_name": "Hiring Pipeline Tracker",
+        "template": "generic",
+        "phase": "start",
+        "planner": "llm-planner",
+        "steps": [
+          "job_apps",
+          "extract_info",
+          "sheet_init"
+        ]
+      },
+      "prev_hash": "96488e346445b38b228c0233da122112bd7434c2f55d7bef04dbf5005f41b8f7",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 0,
+        "usd": 0
+      },
+      "step_hash": "73d4b3ad4b0a66f2a6cb5df3e4a2e0151e598c6ed5bad08f1303a588e18568e5"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:3",
+      "stage": "CHECK",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:03.126Z",
+      "detail": {
+        "action": "mail_search",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "73d4b3ad4b0a66f2a6cb5df3e4a2e0151e598c6ed5bad08f1303a588e18568e5",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 0,
+        "usd": 0
+      },
+      "step_hash": "c2e67e9fe7b8068c73c8969b77f60be169ee6f8a6c4483da21e68af756e9c0a1"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:4",
+      "stage": "PLAN",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:05.070Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "extract",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "c2e67e9fe7b8068c73c8969b77f60be169ee6f8a6c4483da21e68af756e9c0a1",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 275,
+        "completion_tokens": 63,
+        "latency_ms": 1939,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 338,
+        "usd": 0
+      },
+      "step_hash": "885f3ec3465dc7bc7045b0da32c65eec7479f9bcc68c81b6abf864ef578bb79e"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:5",
+      "stage": "CHECK",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:05.072Z",
+      "detail": {
+        "action": "ai_extract",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "885f3ec3465dc7bc7045b0da32c65eec7479f9bcc68c81b6abf864ef578bb79e",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 338,
+        "usd": 0
+      },
+      "step_hash": "e5b89f02144acf71722483236ec875eef72c76d7c36eadd3c412425e2bb45c53"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:6",
+      "stage": "POLICY",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:05.075Z",
+      "detail": {
+        "action": "workspace",
+        "target": "u:e18a7baf5aaa/sheet:Hiring Pipeline",
+        "playbook_id": "workspace_create_or_get_spreadsheet",
+        "source_msg_id": "agent:f259e794-16bb-4dfa-a6a4-efd27b63d06a",
+        "rule_id": "WORKSPACE_REVERSIBLE_WRITE",
+        "reason": "Reversible workspace write passed the secret, taint, and type checks.",
+        "decision": "AUTONOMOUS",
+        "tier": 0
+      },
+      "prev_hash": "e5b89f02144acf71722483236ec875eef72c76d7c36eadd3c412425e2bb45c53",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 338,
+        "usd": 0
+      },
+      "step_hash": "86e555bea8c50bf8ca66841113c01823541d805c561dea74c35926a83e0c83ca"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:7",
+      "stage": "CHECK",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:05.076Z",
+      "detail": {
+        "action": "workspace",
+        "target": "u:e18a7baf5aaa/sheet:Hiring Pipeline",
+        "outcome": "ALREADY_CURRENT"
+      },
+      "prev_hash": "86e555bea8c50bf8ca66841113c01823541d805c561dea74c35926a83e0c83ca",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 2,
+        "tokens": 338,
+        "usd": 0
+      },
+      "step_hash": "0f170324be1ecf488f42805845c602d8df8d23e98b875f5d5e8fdca15584e956"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:8",
+      "stage": "CHECK",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:05.081Z",
+      "detail": {
+        "action": "append_sheet_rows",
+        "target": "u:e18a7baf5aaa/sheet:Hiring Pipeline",
+        "outcome": "ALREADY_CURRENT",
+        "rows_skipped_duplicates": 2,
+        "row_count": 2
+      },
+      "prev_hash": "0f170324be1ecf488f42805845c602d8df8d23e98b875f5d5e8fdca15584e956",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 2,
+        "tokens": 338,
+        "usd": 0
+      },
+      "step_hash": "1298ce04dc9fed61b9def594018b3500d69062a0c1397f377e5321cd1852fe1b"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:9",
+      "stage": "PLAN",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:07.235Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "review",
+        "status": "RECEIVED",
+        "round": 1
+      },
+      "prev_hash": "1298ce04dc9fed61b9def594018b3500d69062a0c1397f377e5321cd1852fe1b",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 2231,
+        "completion_tokens": 69,
+        "latency_ms": 2150,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 2,
+        "tokens": 2638,
+        "usd": 0
+      },
+      "step_hash": "887b71c1e7bbd2182646af9883cc5bd0e70c1a966e4c067c4b6b7acadd57f2b2"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:10",
+      "stage": "CHECK",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:07.238Z",
+      "detail": {
+        "action": "llm_review",
+        "outcome": "VERIFIED",
+        "rule_id": "LLM_REVIEW"
+      },
+      "prev_hash": "887b71c1e7bbd2182646af9883cc5bd0e70c1a966e4c067c4b6b7acadd57f2b2",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 2,
+        "tokens": 2638,
+        "usd": 0
+      },
+      "step_hash": "d540c20455b4ca84cf244559422d3b84cfe49d0b7096415e10dc3e7998db1041"
+    },
+    {
+      "id": "3f225dc6-880b-4e49-ba72-d23db57dc864:11",
+      "stage": "REPORT",
+      "run_id": "3f225dc6-880b-4e49-ba72-d23db57dc864",
+      "timestamp": "2026-11-28T17:06:07.241Z",
+      "detail": {
+        "autonomy": {
+          "autonomous_verified": 0,
+          "gated_for_approval": 0,
+          "blocked_quarantined": 0
+        },
+        "status": "COMPLETED",
+        "error": null,
+        "emails": 0,
+        "conflicts": 0,
+        "threats": 0,
+        "rollback_available": false
+      },
+      "prev_hash": "d540c20455b4ca84cf244559422d3b84cfe49d0b7096415e10dc3e7998db1041",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 2506,
+        "completion_tokens": 132,
+        "latency_ms": 4089,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 2,
+        "tokens": 2638,
+        "usd": 0
+      },
+      "step_hash": "554681c3f7f2bd071d2ee40ef211130ae7c6e83814717cd898d5ccbbeb5dd0af"
+    }
+  ],
+  "step_count": 11,
+  "head_hash": "554681c3f7f2bd071d2ee40ef211130ae7c6e83814717cd898d5ccbbeb5dd0af",
+  "mode": "llm",
+  "model_usage": {
+    "provider": "ollama",
+    "model": "qwen2.5:7b",
+    "prompt_tokens": 2506,
+    "completion_tokens": 132,
+    "latency_ms": 4089,
+    "estimated_usd": 0
+  }
+}
