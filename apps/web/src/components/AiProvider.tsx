@@ -62,7 +62,7 @@ export function AiProvider() {
     finally { setBusy(false); }
   };
 
-  return <section className="inbox-panel ai-provider">
+  return <section className="inbox-panel ai-provider" id="ai">
     <h2><BrainCircuit size={19} /> AI provider</h2>
     <p>The AI that turns your plain-language requests into agents, reads your mail, and writes replies. Your key is stored encrypted and never shown again.</p>
     {!view ? <p>Loading…</p> : <form className="ai-provider-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>

@@ -1,0 +1,527 @@
+{
+  "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+  "steps": [
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:1",
+      "stage": "TRIGGER",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:40.287Z",
+      "detail": {
+        "trigger": "agent:878804e7-68fd-49df-8c98-43d22352bf34",
+        "mailbox_mode": "sandbox",
+        "agent_mode": "llm",
+        "policy_version": 1
+      },
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 0,
+        "tokens": 0,
+        "usd": 0
+      },
+      "step_hash": "d984b7932a819105cd3c03ef0f3a51867cf4abbfdfc51ce1f467ed4f9e934238"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:2",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:40.291Z",
+      "detail": {
+        "agent_id": "878804e7-68fd-49df-8c98-43d22352bf34",
+        "agent_name": "School Dates Adder",
+        "template": "generic",
+        "phase": "start",
+        "planner": "llm-planner",
+        "steps": [
+          "school_emails",
+          "extract_dates",
+          "filter_dates",
+          "add_to_calendar"
+        ]
+      },
+      "prev_hash": "d984b7932a819105cd3c03ef0f3a51867cf4abbfdfc51ce1f467ed4f9e934238",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 0,
+        "usd": 0
+      },
+      "step_hash": "9730272c4f5895a6df906df593da498c619a2b1fc937ae6f1eb31220e723ca3f"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:3",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:40.609Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "classify",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "9730272c4f5895a6df906df593da498c619a2b1fc937ae6f1eb31220e723ca3f",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 789,
+        "completion_tokens": 7,
+        "latency_ms": 312,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 796,
+        "usd": 0
+      },
+      "step_hash": "2542e5c7eee9847cc48a46c8bb752c050d0c86ef83c878acdf2105a1257ba33e"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:4",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:41.034Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "classify",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "2542e5c7eee9847cc48a46c8bb752c050d0c86ef83c878acdf2105a1257ba33e",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 558,
+        "completion_tokens": 13,
+        "latency_ms": 422,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 1367,
+        "usd": 0
+      },
+      "step_hash": "8d5940a26584465040c580844748148efad0d9c8c60566b43307aa24d68000e8"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:5",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:41.214Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "classify",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "8d5940a26584465040c580844748148efad0d9c8c60566b43307aa24d68000e8",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 483,
+        "completion_tokens": 5,
+        "latency_ms": 177,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 1855,
+        "usd": 0
+      },
+      "step_hash": "8be44a7b007313d9eb68eb8e44d034c794b026ffdb353836c8fba1346877d9bd"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:6",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:41.216Z",
+      "detail": {
+        "action": "mail_search",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "8be44a7b007313d9eb68eb8e44d034c794b026ffdb353836c8fba1346877d9bd",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 1855,
+        "usd": 0
+      },
+      "step_hash": "9448aefb67715e6c5e24d028e755f96935a4a5603d901b9d52908495a306b649"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:7",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.142Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "extract",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "9448aefb67715e6c5e24d028e755f96935a4a5603d901b9d52908495a306b649",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 323,
+        "completion_tokens": 101,
+        "latency_ms": 2922,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2279,
+        "usd": 0
+      },
+      "step_hash": "07f6734f4a4890e106fb8c764393a7c1481fa630ea43fee3b2d5801dc06a284f"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:8",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.146Z",
+      "detail": {
+        "action": "ai_extract",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "07f6734f4a4890e106fb8c764393a7c1481fa630ea43fee3b2d5801dc06a284f",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2279,
+        "usd": 0
+      },
+      "step_hash": "4d8053d77d7be1aa9f17263e62a1232d5786fbbd8ec2a768ca4dc6f0136121bb"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:9",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.615Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "extract",
+        "status": "RECEIVED"
+      },
+      "prev_hash": "4d8053d77d7be1aa9f17263e62a1232d5786fbbd8ec2a768ca4dc6f0136121bb",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 156,
+        "completion_tokens": 16,
+        "latency_ms": 465,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "2b9d378523ca2949b715fbdf2d07613de75e6ca19ed7915f37f390cbdd7cebb2"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:10",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.616Z",
+      "detail": {
+        "action": "ai_extract",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "2b9d378523ca2949b715fbdf2d07613de75e6ca19ed7915f37f390cbdd7cebb2",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "cac4014eef657adaf9b32da16998635b7d0a1729e5531fdec201030c13890551"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:11",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.620Z",
+      "detail": {
+        "action": "filter",
+        "outcome": "VERIFIED",
+        "rule_id": "READ_ONLY_SCOPED"
+      },
+      "prev_hash": "cac4014eef657adaf9b32da16998635b7d0a1729e5531fdec201030c13890551",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "58d926f13b9a5756cf88127d2378ef2dce614292985d9b963e8970a001269710"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:12",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.623Z",
+      "detail": {
+        "action": "add_reminder",
+        "outcome": "VERIFIED",
+        "rule_id": "ALREADY_CURRENT"
+      },
+      "prev_hash": "58d926f13b9a5756cf88127d2378ef2dce614292985d9b963e8970a001269710",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "2191d0fbf14e652f8a5dc9e290ca539207ab7fc6861d72eddf8792d8097c71f0"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:13",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.627Z",
+      "detail": {
+        "action": "add_reminder",
+        "outcome": "VERIFIED",
+        "rule_id": "ALREADY_CURRENT"
+      },
+      "prev_hash": "2191d0fbf14e652f8a5dc9e290ca539207ab7fc6861d72eddf8792d8097c71f0",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "6e7b67469ba8c7444a6958f430f17c1a842ed5ecb331e16981899f621a61b692"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:14",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:44.630Z",
+      "detail": {
+        "action": "add_reminder",
+        "outcome": "VERIFIED",
+        "rule_id": "ALREADY_CURRENT"
+      },
+      "prev_hash": "6e7b67469ba8c7444a6958f430f17c1a842ed5ecb331e16981899f621a61b692",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 2451,
+        "usd": 0
+      },
+      "step_hash": "751ec9525cab88c70aff3fd19d814531e9fd671dc479c5ec828a1a1b146af2b4"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:15",
+      "stage": "PLAN",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:49.943Z",
+      "detail": {
+        "event": "AGENT_MODEL_CALL",
+        "phase": "review",
+        "status": "RECEIVED",
+        "round": 1
+      },
+      "prev_hash": "751ec9525cab88c70aff3fd19d814531e9fd671dc479c5ec828a1a1b146af2b4",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 2539,
+        "completion_tokens": 93,
+        "latency_ms": 5309,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 5083,
+        "usd": 0
+      },
+      "step_hash": "0163038b8e36b8cae77572b1a00cdc89e17181e01b01076ca1b93dc82db54fe3"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:16",
+      "stage": "CHECK",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:49.945Z",
+      "detail": {
+        "action": "llm_review",
+        "outcome": "VERIFIED",
+        "rule_id": "LLM_REVIEW"
+      },
+      "prev_hash": "0163038b8e36b8cae77572b1a00cdc89e17181e01b01076ca1b93dc82db54fe3",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "latency_ms": 0,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 5083,
+        "usd": 0
+      },
+      "step_hash": "d31b0d8f33948a52754333211c13ede42c02675a82c3fac0d6bab9458b0ed67c"
+    },
+    {
+      "id": "62d3aa3a-4370-468d-b721-a9c0f4032760:17",
+      "stage": "REPORT",
+      "run_id": "62d3aa3a-4370-468d-b721-a9c0f4032760",
+      "timestamp": "2026-11-28T17:10:49.950Z",
+      "detail": {
+        "autonomy": {
+          "autonomous_verified": 0,
+          "gated_for_approval": 0,
+          "blocked_quarantined": 0
+        },
+        "status": "COMPLETED",
+        "error": null,
+        "emails": 0,
+        "conflicts": 0,
+        "threats": 0,
+        "rollback_available": false
+      },
+      "prev_hash": "d31b0d8f33948a52754333211c13ede42c02675a82c3fac0d6bab9458b0ed67c",
+      "mode": "llm",
+      "model_usage": {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "prompt_tokens": 4848,
+        "completion_tokens": 235,
+        "latency_ms": 9607,
+        "estimated_usd": 0
+      },
+      "budgets": {
+        "outbound": 0,
+        "calendar": 0,
+        "steps": 1,
+        "tokens": 5083,
+        "usd": 0
+      },
+      "step_hash": "4415de3c22f3f05307d2d11f9128696e75d68d07804c1dd0397c91ca096a1830"
+    }
+  ],
+  "step_count": 17,
+  "head_hash": "4415de3c22f3f05307d2d11f9128696e75d68d07804c1dd0397c91ca096a1830",
+  "mode": "llm",
+  "model_usage": {
+    "provider": "ollama",
+    "model": "qwen2.5:7b",
+    "prompt_tokens": 4848,
+    "completion_tokens": 235,
+    "latency_ms": 9607,
+    "estimated_usd": 0
+  }
+}

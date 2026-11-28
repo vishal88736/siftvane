@@ -41,6 +41,8 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
   const [busy, setBusy] = useState('');
   // Removed agents and the bookkeeping records of direct MCP tool calls are not agents the user made.
   const agents = data.agents.filter((agent) => agent.status !== 'archived' && agent.workflow_plan.template !== 'interactive');
+  const working = agents.filter((agent) => agent.status === 'active' || agent.status === 'input_required' || agent.state.pending_approvals.length > 0);
+  const resting = agents.filter((agent) => !working.includes(agent));
   const needsGoogle = session?.google_enabled && session.live_enabled && (!session.user || !session.inboxes.length);
 
   const create = async () => {
@@ -86,8 +88,21 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
 
     <section className="home-agents" aria-label="Your agents">
       <h2>Your agents</h2>
-      {!agents.length ? <p className="home-empty">No agents yet. Describe one above.</p> : <ul>
-        {agents.map((agent) => {
+      {!agents.length ? <p className="home-empty">No agents yet. Describe one above.</p> : <>
+      {!working.length && <p className="home-empty">None running right now.</p>}
+      <AgentList list={working} />
+      {resting.length > 0 && <details className="home-resting">
+        <summary>Finished or paused ({resting.length})</summary>
+        <AgentList list={resting} />
+      </details>}
+      </>}
+      {agents.length > 0 && <a className="inbox-text-link" href="#agents">See step-by-step logs and created files →</a>}
+    </section>
+  </div>;
+
+  function AgentList({ list }: { list: Agent[] }) {
+    return <ul>
+        {list.map((agent) => {
           const [sentence, tone] = agentSentence(agent);
           const running = agent.status === 'active' || agent.status === 'input_required';
           return <li key={agent.id} className="home-agent" data-testid="home-agent">
@@ -103,8 +118,6 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
             </div>
           </li>;
         })}
-      </ul>}
-      {agents.length > 0 && <a className="inbox-text-link" href="#agents">See step-by-step logs and created files →</a>}
-    </section>
-  </div>;
+      </ul>;
+  }
 }
