@@ -1,3 +1,4 @@
+import { BehaviorLearner } from './platform/behavior.js';
 import { existsSync, rmSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import cors from '@fastify/cors';
@@ -130,10 +131,11 @@ export async function createSiftvaneApp(overrides?: {
   const ai = new AiSettings(inbox.store.sqlite, config.googleTokenKey || config.encryptionKey.toString('hex'), inbox.agent, (choice) => inbox.useAgent(choice));
   if (!overrides?.agent) ai.load();
   const platform = new PlatformService(inbox.store, dbHandle.sqlite, inbox.registry);
-  const missions = new MissionRunner(inbox, platform, { webOrigin: config.webOrigin });
+  const behavior = new BehaviorLearner(accounts, inbox, platform, config.inboxLive ? undefined : 0);
+  const missions = new MissionRunner(inbox, platform, { webOrigin: config.webOrigin, behavior });
   missions.start();
-  registerPlatformRoutes(app, { inbox, platform, missions, accounts, config, ai });
-  registerGoogleAuthRoutes(app, accounts, config, inbox);
+  registerPlatformRoutes(app, { inbox, platform, missions, accounts, config, ai, behavior });
+  registerGoogleAuthRoutes(app, accounts, config, inbox, behavior);
   registerInboxRoutes(app, inbox, config, killSwitchService, accounts, lockfile, platform);
 
   registerMcpRoutes(app, {
@@ -161,6 +163,7 @@ export async function createSiftvaneApp(overrides?: {
       app.server.closeAllConnections?.();
       await missions.close();
       await app.close();
+      await behavior.close();
       await inbox.close();
       dbHandle.close();
     },

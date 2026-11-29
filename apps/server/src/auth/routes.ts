@@ -1,3 +1,4 @@
+import type { BehaviorLearner } from '../platform/behavior.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
 import type { SiftvaneConfig } from '../config.js';
@@ -15,7 +16,7 @@ const errors: Record<string, number> = {
   GOOGLE_REAUTH_REQUIRED: 409, GOOGLE_TOKEN_EXCHANGE_FAILED: 502, GOOGLE_TOKENS_INVALID: 502,
 };
 
-export function registerGoogleAuthRoutes(app: FastifyInstance, accounts: GoogleAccounts, config: SiftvaneConfig, inbox: InboxEngine) {
+export function registerGoogleAuthRoutes(app: FastifyInstance, accounts: GoogleAccounts, config: SiftvaneConfig, inbox: InboxEngine, behavior?: BehaviorLearner) {
   app.register(async (router) => {
     router.addHook('preHandler', async (request, reply) => {
       reply.headers({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
@@ -61,7 +62,10 @@ export function registerGoogleAuthRoutes(app: FastifyInstance, accounts: GoogleA
       if (!query.code || query.error) return reply.redirect(new URL('/settings?google=cancelled', config.webOrigin).toString());
       const result = await accounts.complete(query.code, query.state, request.headers.cookie);
       if (result.next) return reply.header('Set-Cookie', result.next.cookie).redirect(result.next.url);
-      if ('inboxId' in result && result.inboxId) inbox.store.policy(`live:${result.inboxId}`);
+      if ('inboxId' in result && result.inboxId) {
+        inbox.store.policy(`live:${result.inboxId}`);
+        if (config.inboxLive) behavior?.queueOnActivity(result.inboxId);
+      }
       reply.header('Set-Cookie', [cookie(flowCookie, '', 0, accounts.secure), cookie(legacyFlowCookie, '', 0, accounts.secure),
         ...(result.session ? [result.session, cookie(legacySessionCookie, '', 0, accounts.secure)] : [])]);
       return reply.redirect(new URL('/settings?google=connected', config.webOrigin).toString());

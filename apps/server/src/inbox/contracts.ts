@@ -1,4 +1,4 @@
-import type { InboxCalendarEvent, InboxStage } from '@siftvane/shared';
+import type { AutonomyMode, InboxCalendarEvent, InboxStage } from '@siftvane/shared';
 
 import type { AgentMode, ModelUsage } from './agentConfig.js';
 
@@ -8,6 +8,17 @@ export type Decision = 'AUTONOMOUS' | 'APPROVAL_REQUIRED' | 'BLOCKED';
 export type ActionKind = 'calendar' | 'send' | 'draft' | 'mail' | 'review' | 'handoff' | 'workspace';
 export type RunStatus = 'RUNNING' | 'COMPLETED' | 'HALTED' | 'FAILED';
 export type Snapshot = Record<string, unknown> | null;
+
+export interface MeetingSlot {
+  start: string;
+  end: string;
+  timeZone: string;
+}
+
+export interface CalendarAvailability {
+  timeZone: string;
+  busy: { id: string; start: string; end: string }[];
+}
 
 /** An action an agent wants to take; every one passes policy, then is applied and read back. */
 export interface SafeAction {
@@ -21,6 +32,9 @@ export interface SafeAction {
   contact?: string;
   sensitiveTarget?: string;
   externalGuests?: boolean;
+  meetingOffer?: MeetingSlot & { agentId: string; receivedAt: string; sentAt?: string };
+  notifyCalendarGuests?: boolean;
+  senderAutonomy?: { mode: Exclude<AutonomyMode, 'approval'>; verified: boolean };
   expectedBefore?: Snapshot;
   relatedPlaybooks?: string[];
   workspaceOwner?: { userId: string; agentId: string | null; runId?: string | null };
@@ -49,14 +63,18 @@ export interface Claim {
   plan: SafeAction;
   tier: Tier;
   ruleId: string;
-  status: 'CLAIMED' | 'APPLIED' | 'VERIFIED' | 'REVIEW_REQUIRED' | 'ROLLED_BACK' | 'ROLLBACK_PENDING';
+  status: 'CLAIMED' | 'APPLIED' | 'VERIFIED' | 'RETRYABLE' | 'REVIEW_REQUIRED' | 'ROLLED_BACK' | 'ROLLBACK_PENDING';
   providerId: string | null;
+  dedupeKey?: string;
   creationPending?: boolean;
   traceId: string | null;
 }
 
 export interface MailSearch {
   keywords: string[];
+  threadId?: string;
+  afterEpochSeconds?: number;
+  onMessageScanned?: (receivedAtMs: number) => void;
   from_contains?: string;
   subject_contains?: string;
   newer_than_days?: number;
@@ -119,6 +137,7 @@ export interface RunTrace {
 export interface InboxTarget {
   read(action: Pick<SafeAction, 'kind' | 'target'>, providerId?: string | null): Promise<Snapshot>;
   calendar(): Promise<InboxCalendarEvent[]>;
+  calendarAvailability(start: string, end: string, signal?: AbortSignal): Promise<CalendarAvailability>;
   all(kind: ActionKind): Snapshot[];
   dispatch(action: SafeAction, tier: Tier, before: Snapshot, id: string, signal: AbortSignal, onCreated?: (providerId: string) => void): Promise<string>;
   restore(claim: Claim, signal: AbortSignal): Promise<void>;
@@ -135,7 +154,9 @@ export interface Attention {
   editable_payload: Snapshot;
   batch_actions?: SafeAction[];
   execution_run_ids?: string[];
-  status: 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'FAILED';
+  execution_started_at?: string;
+  reconciliation?: string;
+  status: 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'FAILED' | 'REVIEW_REQUIRED';
   mode: Mode;
 }
 

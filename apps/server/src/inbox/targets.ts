@@ -46,6 +46,13 @@ export class SandboxTarget implements InboxTarget {
     return this.store.entities<InboxCalendarEvent>(this.mode, 'calendar');
   }
 
+  async calendarAvailability(start: string, end: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const events = await this.calendar();
+    return { timeZone: 'UTC', busy: events.filter((event) => Date.parse(event.start) < Date.parse(end) &&
+      Date.parse(start) < Date.parse(event.end)).map(({ id, start, end }) => ({ id, start, end })) };
+  }
+
   all(kind: ActionKind) {
     return this.store.entities(this.mode, kind);
   }
@@ -161,13 +168,15 @@ export class LiveTarget implements InboxTarget {
     this.guard();
     if (!(this.gmail instanceof GmailLiveAdapter)) throw new Error('LIVE_ADAPTER_UNAVAILABLE');
     const [messages, labels] = await Promise.all([
-      search ? this.gmail.listForProgram(search, signal) : this.gmail.listForInbox('newer_than:14d -in:spam -in:trash', signal),
+      search?.threadId ? this.gmail.getThread(search.threadId, signal).then((thread) => thread.messages) :
+        search ? this.gmail.listForProgram(search, signal) : this.gmail.listForInbox('newer_than:14d -in:spam -in:trash', signal),
       search ? Promise.resolve(null) : this.request<GmailLabels>('/labels', { signal }),
     ]);
     const names = new Map(labels?.labels?.map((label) => [label.id, label.name]));
     return messages.map((email) => ({
       id: email.id, threadId: email.threadId, from: email.from, subject: email.subject,
-      replyTo: email.replyTo, internetId: email.internetId, references: email.references, contextOnly: email.contextOnly, verifiedSender: email.verifiedSender || undefined,
+      replyTo: email.replyTo, internetId: email.internetId, references: email.references, contextOnly: email.contextOnly,
+      verifiedSender: email.verifiedSender,
       receivedAt: new Date(email.date).toISOString(), text: email.body, html: email.html,
       attachmentNames: email.attachmentNames, attachments: email.attachmentParts, labels: email.labels.map((id) => names.get(id) ?? id).sort(), sent: email.labels.includes('SENT'),
       loadAttachments: 'loadAttachments' in email ? email.loadAttachments as ReaderMessage['loadAttachments'] : undefined,
@@ -179,6 +188,11 @@ export class LiveTarget implements InboxTarget {
   async calendar() {
     this.guard();
     return this.google.list();
+  }
+
+  calendarAvailability(start: string, end: string, signal?: AbortSignal) {
+    this.guard();
+    return this.google.availability(start, end, signal);
   }
 
   all(kind: ActionKind) {
@@ -248,7 +262,7 @@ export class LiveTarget implements InboxTarget {
     this.guard();
     signal.throwIfAborted();
     if (action.kind === 'calendar') {
-      await this.google.write(action.target, before, action.after, signal);
+      await this.google.write(action.target, before, action.after, signal, action.notifyCalendarGuests);
     } else if (action.kind === 'mail') {
       await this.changeLabels(action.target, before, action.after, signal);
     } else if (action.kind === 'send' || action.kind === 'draft') {
@@ -263,6 +277,9 @@ export class LiveTarget implements InboxTarget {
       const replyTo = original && (
         address(original.from) === payload.to || (original.labels.includes('SENT') && original.to.some((recipient) => address(recipient) === payload.to))
       ) && original.internetId && messageRef(original.internetId) && cleanSubject(original.subject) === cleanSubject(payload.subject) ? original : null;
+      if ((action.playbook === 'agent_reply' || action.playbook === 'meeting_offer') && !replyTo) {
+        throw new Error('GMAIL_REPLY_THREAD_UNAVAILABLE');
+      }
       const boundary = 'siftvane-' + sha256(id).slice(0, 32);
       const mime = [
         'To: ' + payload.to, 'Subject: ' + mimeSubject(payload.subject),
@@ -289,7 +306,7 @@ export class LiveTarget implements InboxTarget {
   async restore(claim: Claim, signal: AbortSignal) {
     const current = await this.read(claim, claim.providerId);
     if (!matches(current, claim.after)) throw new Error('TARGET_CHANGED_SINCE_RUN');
-    if (claim.kind === 'calendar') await this.google.write(claim.target, current, claim.before, signal);
+    if (claim.kind === 'calendar') await this.google.write(claim.target, current, claim.before, signal, claim.plan.notifyCalendarGuests);
     else if (claim.kind === 'mail') await this.changeLabels(claim.target, current, claim.before, signal);
     else if (claim.kind === 'draft' && claim.providerId) await this.request('/drafts/' + encodeURIComponent(claim.providerId), { method: 'DELETE', signal });
     else if (claim.kind === 'send') throw new Error('SENT_MAIL_CANNOT_BE_RECALLED');

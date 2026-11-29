@@ -42,6 +42,13 @@ const acceptedScopes = new Set<string>([...scopes.identity, ...scopes.readonly, 
   workspaceScopes.photosAppCreated, workspaceScopes.photosReadonly, 'email', 'profile']);
 const tokenEndpoint = 'https://oauth2.googleapis.com/token';
 const retiring = 30_000;
+const permanentTokenErrors = new Set(['invalid_grant', 'unauthorized_client', 'invalid_client', 'access_denied']);
+
+class TokenExchangeFailure extends Error {
+  constructor(readonly permanent: boolean, readonly transient: boolean) {
+    super(permanent ? 'GOOGLE_REAUTH_REQUIRED' : transient ? 'GOOGLE_TOKEN_REFRESH_UNAVAILABLE' : 'GOOGLE_TOKEN_EXCHANGE_FAILED');
+  }
+}
 export const sessionCookie = 'siftvane_session';
 export const flowCookie = 'siftvane_google_flow';
 export const legacySessionCookie = 'clam_session';
@@ -231,10 +238,11 @@ export class GoogleAccounts {
     const response = await this.request(tokenEndpoint, {
       method: 'POST', signal: AbortSignal.timeout(12_000), redirect: 'error',
       body: new URLSearchParams({ ...data, client_id: this.config.googleClientId, client_secret: this.config.googleClientSecret }),
-    });
+    }).catch(() => { throw new TokenExchangeFailure(false, true); });
     if (!response.ok) {
       const failure = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(failure?.error === 'invalid_grant' ? 'GOOGLE_REAUTH_REQUIRED' : 'GOOGLE_TOKEN_EXCHANGE_FAILED');
+      throw new TokenExchangeFailure([400, 401].includes(response.status) && permanentTokenErrors.has(failure?.error ?? ''),
+        response.status === 429 || response.status >= 500);
     }
     const result = await response.json() as GoogleTokens;
     if (!result.access_token || !Number.isFinite(result.expires_in) || result.expires_in <= 0) throw new Error('GOOGLE_TOKENS_INVALID');
@@ -382,16 +390,26 @@ export class GoogleAccounts {
       if (rejected && row.expires_at > Date.now() + retiring && this.decrypt(row, 'access') !== rejected) return this.decrypt(row, 'access');
       const key = this.decrypt(row, 'refresh');
       try {
-        const result = await this.tokens({ grant_type: 'refresh_token', refresh_token: key });
+        const request = () => this.tokens({ grant_type: 'refresh_token', refresh_token: key });
+        let result: GoogleTokens | undefined;
+        for (let attempt = 0; !result; attempt++) {
+          try { result = await request(); }
+          catch (error) {
+            if (!(error instanceof TokenExchangeFailure) || !error.transient || attempt === 2) throw error;
+            await new Promise<void>((resolve) => setTimeout(resolve, 200 * 2 ** attempt));
+          }
+        }
         const granted = result.scope ? exactScopes(result.scope) : JSON.parse(row.granted_scopes) as string[];
         const latest = this.connection(inboxId);
         if (latest?.status !== 'active' || latest.encrypted_refresh_token !== row.encrypted_refresh_token) throw new Error('GOOGLE_REAUTH_REQUIRED');
         this.save(inboxId, row.user_id, { sub: row.google_sub, email: row.email }, result, result.refresh_token ?? key, granted);
         return result.access_token;
-      } catch {
-        this.db.prepare("UPDATE oauth_connections SET status='reauth_required', updated_at=? WHERE inbox_id=? AND encrypted_refresh_token=?")
-          .run(nowIso(), inboxId, row.encrypted_refresh_token);
-        throw new Error('GOOGLE_REAUTH_REQUIRED');
+      } catch (error) {
+        if (error instanceof TokenExchangeFailure && error.permanent) {
+          this.db.prepare("UPDATE oauth_connections SET status='reauth_required', updated_at=? WHERE inbox_id=? AND encrypted_refresh_token=?")
+            .run(nowIso(), inboxId, row.encrypted_refresh_token);
+        }
+        throw error;
       }
     })().finally(() => this.refreshing.delete(inboxId));
     this.refreshing.set(inboxId, refresh);
@@ -437,10 +455,7 @@ export class GoogleAccounts {
         token = await this.refresh(inboxId, token);
         continue;
       }
-      if (response.status === 401) {
-        this.db.prepare("UPDATE oauth_connections SET status='reauth_required',updated_at=? WHERE inbox_id=?").run(nowIso(), inboxId);
-        throw new Error('GOOGLE_REAUTH_REQUIRED');
-      }
+      if (response.status === 401) throw new Error('GOOGLE_ACCESS_TOKEN_REJECTED');
       if (response.status === 403 || (response.status === 400 && capability === 'photos:read')) {
         const failure = (await response.clone().json().catch(() => null) as {
           error?: { errors?: { reason?: string }[]; details?: { reason?: string }[]; status?: string };

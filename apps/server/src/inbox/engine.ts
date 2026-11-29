@@ -17,6 +17,7 @@ import { SandboxWorkspaceAdapter } from '../workspace/adapters.js';
 import { WorkspaceRegistry } from '../workspace/registry.js';
 import { CompositeTarget } from '../workspace/target.js';
 import type { WorkspaceAdapter } from '../workspace/types.js';
+import { isCalendarFree } from '../calendar/scheduling.js';
 
 const errorCode = (error: unknown) => {
   const message = error instanceof Error ? error.message : 'UNKNOWN_ERROR';
@@ -129,6 +130,9 @@ export class InboxEngine extends EventEmitter {
     this.guard();
     signal?.throwIfAborted();
     if (mode === 'sandbox') {
+      if (search?.threadId) return this.store.sqlite.prepare(
+        "SELECT body FROM inbox_sandbox_messages WHERE scope IN ('inbox','workspace') AND json_extract(body,'$.threadId')=? ORDER BY rowid",
+      ).all(search.threadId).map((row) => JSON.parse(String(row.body)) as ReaderMessage);
       return this.store.sqlite.prepare("SELECT body FROM inbox_sandbox_messages WHERE scope IN ('inbox','workspace') ORDER BY rowid")
         .all().map((row) => JSON.parse(String(row.body)) as ReaderMessage);
     }
@@ -168,6 +172,12 @@ export class InboxEngine extends EventEmitter {
 
   requireMutationScope(mode: Mode, kind: ActionKind) {
     if (mode !== 'sandbox') this.config.live?.mutationScope(mode, kind);
+  }
+
+  calendarAvailability(mode: Mode, start: string, end: string, signal?: AbortSignal) {
+    this.guard();
+    signal?.throwIfAborted();
+    return this.target(mode).calendarAvailability(start, end, signal);
   }
 
   private requireSafePayload(mode: Mode, action: Pick<SafeAction, 'kind' | 'after'>) {
@@ -324,7 +334,7 @@ export class InboxEngine extends EventEmitter {
     this.active.get(runId)?.session.controller.abort(new Error(reason));
   }
 
-  async recordMcpRead(mode: Mode, caller: McpCaller, detail: Record<string, unknown> = {}, failure?: string) {
+  async recordMcpRead(mode: Mode, caller: McpCaller, detail: Record<string, unknown> = {}, failure?: string, control = false) {
     this.guard();
     const { version, policy } = this.store.policy(mode);
     const run = this.store.start('mcp.' + caller.tool, mode, version, policy);
@@ -333,14 +343,18 @@ export class InboxEngine extends EventEmitter {
     run.mcp_caller = caller;
     const session = { run, policy, controller: new AbortController(), ordinal: 0, head: genesisHash };
     this.emitStep(session, 'TRIGGER', { trigger: run.trigger, mailbox_mode: mode });
-    this.emitStep(session, 'POLICY', { rule_id: failure ?? 'MCP_SCOPED_READ', decision: failure ? 'BLOCKED' : 'ALLOWED' });
-    if (!failure) this.emitStep(session, 'CHECK', { ...detail, action: caller.tool, outcome: 'VERIFIED' });
+    this.emitStep(session, 'POLICY', { rule_id: failure ?? (control ? 'MCP_SCOPED_CONTROL' : 'MCP_SCOPED_READ'), decision: failure ? 'BLOCKED' : 'ALLOWED' });
+    if (!failure) {
+      if (control) this.emitStep(session, 'ACT', { ...detail, action: caller.tool, outcome: 'APPLIED' });
+      this.emitStep(session, 'CHECK', { ...detail, action: caller.tool, outcome: 'VERIFIED' });
+    }
     run.status = failure ? 'FAILED' : 'COMPLETED';
     run.error = failure ?? null;
     run.completedAt = new Date().toISOString();
     this.emitStep(session, 'REPORT', { status: run.status, error: run.error }, run.model_usage);
     await this.writeReceipt(run);
     this.emit('state', { id: run.id, status: run.status });
+    return run.id;
   }
 
   recordScopedEvent<T>(mode: Mode, trigger: string, work: (record: (detail: Record<string, unknown>, stage?: 'PLAN' | 'CHECK') => string) => T, caller?: McpCaller) {
@@ -378,6 +392,16 @@ export class InboxEngine extends EventEmitter {
     }, caller, checkControl);
   }
 
+  private async checkMeetingAvailability(session: Session, action: SafeAction) {
+    if (!action.meetingOffer && !action.notifyCalendarGuests) return;
+    const slot = action.meetingOffer ?? inboxCalendarSchema.parse(action.after);
+    if (session.run.mode !== 'sandbox' && Date.parse(slot.start) <= Date.now()) throw new Error('MEETING_TIME_HAS_PASSED');
+    await this.charge(session);
+    const availability = await this.calendarAvailability(session.run.mode, slot.start, slot.end, session.controller.signal);
+    this.checkout(session);
+    if (!isCalendarFree(slot, availability.busy, action.kind === 'calendar' ? action.target : undefined)) throw new Error('CALENDAR_COLLISION');
+  }
+
   private async missionAction(session: Session, action: SafeAction): Promise<MissionOutcome> {
     this.checkout(session);
     const { run } = session;
@@ -413,11 +437,21 @@ export class InboxEngine extends EventEmitter {
       }
       return { ...verdict, policyStep, approvalId, verified: false };
     }
+    await this.checkMeetingAvailability(session, action);
     await this.apply(session, action, verdict.tier, verdict.ruleId);
     const checkStep = session.last?.stage === 'CHECK' && session.last !== policyStep ? session.last : undefined;
     const outcome = String(checkStep?.detail.outcome ?? '');
-    return { ...verdict, policyStep, checkStep, outcome,
-      verified: ['VERIFIED', 'ALREADY_CURRENT', 'DEDUPLICATED', 'RECONCILED'].includes(outcome) };
+    const verified = ['VERIFIED', 'ALREADY_CURRENT', 'DEDUPLICATED', 'RECONCILED'].includes(outcome);
+    if (verified && (action.meetingOffer || action.notifyCalendarGuests)) {
+      const claim = this.store.latestClaim(actionId(action, run.mode));
+      const delivered = claim?.runId === run.id ? action : claim?.plan ?? action;
+      const sentAt = claim && this.store.run(claim.runId)?.startedAt || run.startedAt;
+      const proposed_action = delivered.meetingOffer ? { ...delivered, meetingOffer: { ...delivered.meetingOffer, sentAt } } : delivered;
+      this.store.addApproval({ approval_id: `approval_${actionId(action, run.mode).slice(0, 24)}_v${run.policyVersion}`,
+        run_id: run.id, mode: run.mode, priority: 'medium', expires_at: run.startedAt, triggered_rule_id: verdict.ruleId,
+        reason: verdict.reason, proposed_action, editable_payload: null, status: 'APPROVED' });
+    }
+    return { ...verdict, policyStep, checkStep, outcome, verified };
   }
 
   private async missionBatch(session: Session, actions: SafeAction[], reason: string): Promise<MissionOutcome> {
@@ -600,7 +634,7 @@ export class InboxEngine extends EventEmitter {
       this.store.transaction(() => {
         const current = this.store.approval(row.approval_id);
         if (current?.status !== (begin ? 'PENDING' : 'EXECUTING')) throw new Error('APPROVAL_NOT_PENDING');
-        this.store.updateApproval({ ...row, status: 'EXECUTING', execution_run_ids: [...ids] });
+        this.store.updateApproval({ ...row, status: 'EXECUTING', execution_started_at: session.run.startedAt, execution_run_ids: [...ids] });
       });
       this.emitStep(session, 'POLICY', { rule_id: row.triggered_rule_id, operator_approved: true, tier: 2,
         approval_id: row.approval_id, batch_size: actions.length, chunk_size: chunk.length });
@@ -635,8 +669,8 @@ export class InboxEngine extends EventEmitter {
     const target = this.target(run.mode);
     const id = actionId(action, run.mode);
     const expected = expectedAfter(action, tier);
-    const existing = this.store.action(id);
-    if (existing && existing.status !== 'ROLLED_BACK') {
+    const existing = this.store.latestClaim(id);
+    if (existing && existing.status !== 'ROLLED_BACK' && existing.status !== 'RETRYABLE') {
       if (existing.status === 'VERIFIED') {
         this.emitStep(session, 'CHECK', { action_id: id, outcome: 'DEDUPLICATED' });
       } else {
@@ -667,7 +701,7 @@ export class InboxEngine extends EventEmitter {
     }
     const key = existing ? sha256(id + '\0' + run.id) : id;
     const entry: Claim = {
-      id: key, runId: run.id, mode: run.mode, kind: action.kind, target: action.target,
+      id: key, dedupeKey: id, runId: run.id, mode: run.mode, kind: action.kind, target: action.target,
       before, after: expected, tier, ruleId, plan: action.kind === 'handoff' || (action.kind === 'send' || action.kind === 'draft') && run.mode !== 'sandbox'
         ? { ...action, after: expected } : action, status: 'CLAIMED', providerId: null, traceId: null,
     };
@@ -716,7 +750,7 @@ export class InboxEngine extends EventEmitter {
   }
 
   resolveApproval(id: string, approved: boolean, edit?: { subject: string; text: string }, calendarEdit?: { start: string; end: string },
-    batchEdits?: { subject: string; text: string }[]) {
+    batchEdits?: { subject: string; text: string }[], delivery?: 'draft' | 'send') {
     const row = this.store.approval(id);
     if (!row || row.status !== 'PENDING') throw new Error('APPROVAL_NOT_PENDING');
     if (Date.parse(row.expires_at) <= Date.now()) {
@@ -746,12 +780,20 @@ export class InboxEngine extends EventEmitter {
       return null;
     }
     const action = { ...row.proposed_action };
+    if (delivery && action.playbook !== 'agent_reply') throw new Error('INVALID_APPROVAL_DELIVERY');
+    if (action.playbook === 'agent_reply') action.kind = delivery === 'draft' ? 'draft' : 'send';
     this.requireMutationScope(row.mode, action.kind);
+    if (action.meetingOffer && edit && (edit.subject !== action.after?.subject || edit.text !== action.after?.text)) {
+      throw new Error('MEETING_OFFER_EDIT_NOT_SUPPORTED');
+    }
     if (edit && (action.kind === 'send' || action.kind === 'draft')) action.after = { ...action.after, ...edit };
     if (calendarEdit && action.kind === 'calendar' && action.after) {
       if (Date.parse(calendarEdit.start) >= Date.parse(calendarEdit.end)) throw new Error('INVALID_CALENDAR_TIME_RANGE');
       const start = new Date(calendarEdit.start).toISOString();
       const end = new Date(calendarEdit.end).toISOString();
+      if (action.notifyCalendarGuests && (start !== action.after.start || end !== action.after.end)) {
+        throw new Error('CONFIRMED_MEETING_TIME_CANNOT_CHANGE');
+      }
       action.after = inboxCalendarSchema.parse({ ...action.after, start, end });
       action.version = sha256(canonicalJson(action.after));
     }
@@ -761,19 +803,26 @@ export class InboxEngine extends EventEmitter {
     const handle = this.launch('approval:' + id, row.mode, async (session) => {
       this.store.transaction(() => {
         if (this.store.approval(id)?.status !== 'PENDING') throw new Error('APPROVAL_NOT_PENDING');
-        this.store.updateApproval({ ...row, status: 'EXECUTING' });
+        this.store.updateApproval({ ...row, status: 'EXECUTING', execution_started_at: session.run.startedAt, execution_run_ids: [session.run.id] });
       });
       this.emitStep(session, 'PLAN', { approval_id: id, action: action.kind, target: action.target });
       this.emitStep(session, 'POLICY', { rule_id: row.triggered_rule_id, operator_approved: true, tier: 2 });
       try {
-        if (action.kind === 'calendar' && action.after) {
+        if (action.meetingOffer || (action.notifyCalendarGuests && action.after)) {
+          await this.checkMeetingAvailability(session, action);
+        } else if (action.kind === 'calendar' && action.after) {
           const event = inboxCalendarSchema.parse(action.after);
           const events = await this.target(row.mode).calendar();
           if (events.some((other) => other.id !== event.id && Date.parse(other.start) < Date.parse(event.end) &&
             Date.parse(event.start) < Date.parse(other.end))) throw new Error('CALENDAR_COLLISION');
         }
         await this.apply(session, action, 2, row.triggered_rule_id);
-        this.store.updateApproval({ ...row, status: 'APPROVED' });
+        if (action.meetingOffer) {
+          const meetingOffer = { ...action.meetingOffer, sentAt: session.run.startedAt };
+          this.store.updateApproval({ ...row, status: 'APPROVED', proposed_action: { ...action, meetingOffer } });
+        } else {
+          this.store.updateApproval({ ...row, status: 'APPROVED' });
+        }
       } catch (error) {
         this.store.updateApproval({ ...row, status: 'FAILED' });
         throw error;
@@ -885,6 +934,55 @@ export class InboxEngine extends EventEmitter {
     }
   }
 
+  recoverStaleApproval(at = Date.now()) {
+    if (this.active.size || this.closing || this.halted()) return;
+    const row = this.store.staleApproval(at);
+    if (!row) return;
+    let handle: ReturnType<InboxEngine['launch']>;
+    try {
+      handle = this.launch('approval_recovery:' + row.approval_id, row.mode, async (session) => {
+        const current = this.store.approval(row.approval_id);
+        if (current?.status !== 'EXECUTING' || current.execution_started_at !== row.execution_started_at) return;
+        const claims = this.store.approvalClaims(current);
+        const expected = current.batch_actions?.length ?? 1;
+        let delivered = 0;
+        let untouched = 0;
+        for (const claim of claims) {
+          if (claim.status === 'VERIFIED') { delivered++; continue; }
+          try {
+            await this.charge(session);
+            const target = this.target(row.mode);
+            const actual = await target.read(claim, claim.providerId ?? (claim.kind === 'send' ? claim.id : undefined));
+            this.checkout(session);
+            if (matches(actual, claim.after)) {
+              const step = this.emitStep(session, 'CHECK', { approval_id: row.approval_id, action_id: claim.id, outcome: 'RECONCILED' });
+              this.store.updateAction({ ...claim, status: 'VERIFIED', traceId: step.id, creationPending: false });
+              delivered++;
+            } else if (['calendar', 'mail', 'workspace'].includes(claim.kind) && !claim.creationPending && matches(actual, claim.before)) {
+              this.store.updateAction({ ...claim, status: 'RETRYABLE' });
+              untouched++;
+            }
+          } catch (error) {
+            this.checkout(session);
+            this.emitStep(session, 'CHECK', { approval_id: row.approval_id, action_id: claim.id, outcome: errorCode(error) });
+          }
+        }
+        const status = delivered === expected ? 'APPROVED' : delivered === 0 && untouched === claims.length ? 'PENDING' : 'REVIEW_REQUIRED';
+        const reconciliation = status === 'APPROVED' ? 'Provider state verified' : status === 'PENDING' ? 'Provider state untouched' : 'Delivery or application could not be confirmed';
+        const sentAt = claims[0] && this.store.run(claims[0].runId)?.startedAt;
+        const action = current.proposed_action;
+        const proposed_action = status === 'APPROVED' && action.meetingOffer && sentAt
+          ? { ...action, meetingOffer: { ...action.meetingOffer, sentAt } } : action;
+        this.store.updateApproval({ ...current, status, reconciliation, proposed_action });
+        this.emitStep(session, 'CHECK', { approval_id: row.approval_id, outcome: status, reconciliation });
+      });
+    } catch (error) {
+      if (errorCode(error) === 'RUN_ALREADY_ACTIVE') return;
+      throw error;
+    }
+    return handle.done;
+  }
+
   startScheduler() {
     if (this.store.acquireLease(this.leaseOwner)) {
       try { this.recoverInterrupted(); }
@@ -901,6 +999,7 @@ export class InboxEngine extends EventEmitter {
         try { this.recoverInterrupted(); }
         finally { this.store.releaseLease(this.leaseOwner); }
       }
+      void this.recoverStaleApproval();
     }, 1000);
     this.scheduler.unref();
   }
@@ -916,7 +1015,7 @@ export class InboxEngine extends EventEmitter {
   briefing(id?: string, mode = this.activeMode()) {
     const selected = id ? this.store.run(id) : null;
     if (selected) mode = selected.mode;
-    const pending = this.store.approvals(mode);
+    const pending = this.store.approvals(mode, id, { pending: true });
     const runs = this.store.runs(mode, false);
     const run = id ? selected : runs.find((item) => !/^(?:rollback|approval):/.test(item.trigger) &&
       (item.trigger !== 'mcp' || this.store.countChanges(item.id) > 0)) ?? null;
@@ -937,7 +1036,7 @@ export class InboxEngine extends EventEmitter {
         playbook_id: action.plan.playbook, related_playbooks: action.plan.relatedPlaybooks ?? [], action: action.kind, tier: action.tier, entity: action.target,
         policy_rule_id: action.ruleId, verified: true, rollback_id: ['send','handoff'].includes(action.kind) ? null : action.id, trace_step_id: action.traceId,
       })),
-      needs_attention: (id ? pending.filter((item) => item.run_id === id) : pending).filter((item) => item.status === 'PENDING'),
+      needs_attention: pending,
       blocked_and_quarantined: trace?.steps.find((step) => Array.isArray(step.detail.blocked_and_quarantined))?.detail.blocked_and_quarantined ?? [],
     };
   }

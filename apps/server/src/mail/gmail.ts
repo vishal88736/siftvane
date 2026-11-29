@@ -105,6 +105,7 @@ function parseGmailMessage(raw: GmailRawMessage): EphemeralEmail {
     replyTo: getHeader('Reply-To') || undefined,
     internetId: getHeader('Message-ID').match(/<[^<> ]+>/)?.[0],
     references: (getHeader('References') + ' ' + getHeader('In-Reply-To')).match(/<[^<> ]+>/g) ?? [],
+    automated: /^true$/i.test(getHeader('X-Agent-Automated')),
     verifiedSender: Boolean(sender && auth?.startsWith('mx.google.com;') && dmarcDomain === sender),
     labels: raw.labelIds ?? [],
     hasAttachments: extracted.attachments.length > 0,
@@ -145,24 +146,24 @@ export class GmailLiveAdapter implements MailboxAdapter {
     };
   }
 
-  async listMessages(query?: string, maxResults = 20): Promise<EphemeralEmail[]> {
+  async listMessages(query?: string, maxResults = 20, signal?: AbortSignal): Promise<EphemeralEmail[]> {
     const qs = new URLSearchParams({
       maxResults: String(Math.max(1, Math.min(maxResults, 50))),
     });
     if (query?.trim()) qs.set('q', query.trim());
 
     const list = await this.gmailFetch<{ messages?: { id: string }[] }>(
-      `/messages?${qs.toString()}`
+      `/messages?${qs.toString()}`, { signal },
     );
     const ids = list.messages ?? [];
-    const results = await Promise.all(ids.map((m) => this.getMessage(m.id)));
+    const results = await Promise.all(ids.map((m) => this.getMessage(m.id, signal)));
     return results.filter((m): m is EphemeralEmail => m !== null);
   }
 
-  async getMessage(messageId: string): Promise<EphemeralEmail | null> {
+  async getMessage(messageId: string, signal?: AbortSignal): Promise<EphemeralEmail | null> {
     try {
       const raw = await this.gmailFetch<GmailRawMessage>(
-        `/messages/${encodeURIComponent(messageId)}?format=full`
+        `/messages/${encodeURIComponent(messageId)}?format=full`, { signal },
       );
       return this.normalize(raw);
     } catch (error) {
@@ -178,9 +179,9 @@ export class GmailLiveAdapter implements MailboxAdapter {
     return Promise.all((list.threads ?? []).map(({ id }) => this.getThread(id)));
   }
 
-  async getThread(id: string) {
+  async getThread(id: string, signal?: AbortSignal) {
     const thread = await this.gmailFetch<{ id: string; messages?: GmailRawMessage[] }>(
-      '/threads/' + encodeURIComponent(id) + '?format=full',
+      '/threads/' + encodeURIComponent(id) + '?format=full', { signal },
     );
     return { id: thread.id, messages: (thread.messages ?? []).slice(-30).map((entry) => this.normalize(entry)) };
   }
@@ -230,23 +231,32 @@ export class GmailLiveAdapter implements MailboxAdapter {
     const keywords = search.keywords.map(searchTerm).filter(Boolean);
     const sender = search.from_contains ? searchTerm(search.from_contains) : '';
     const subject = search.subject_contains ? searchTerm(search.subject_contains) : '';
-    const query = [`newer_than:${search.newer_than_days ?? 14}d`, '-in:spam', '-in:trash', '-in:sent', '-in:drafts',
+    const incremental = search.afterEpochSeconds !== undefined;
+    const after = incremental ? 'after:' + search.afterEpochSeconds : `newer_than:${search.newer_than_days ?? 14}d`;
+    const configuredCeiling = Number(process.env.SIFTVANE_GMAIL_SCAN_LIMIT ?? 250);
+    const ceiling = incremental && Number.isInteger(configuredCeiling) ? Math.max(101, Math.min(2000, configuredCeiling)) : incremental ? 250 : 100;
+    const limit = incremental ? ceiling : search.limit;
+    const query = [after, '-in:spam', '-in:trash', '-in:sent', '-in:drafts',
       sender && 'from:' + sender, subject && 'subject:' + subject, keywords.length && '{' + keywords.join(' ') + '}'].filter(Boolean).join(' ');
     const matched: ProgramEmail[] = [];
     const seen = new Set<string>();
     let pageToken: string | undefined;
     let inspected = 0;
-    for (let page = 0; page < 4 && inspected < 100 && matched.length < search.limit; page++) {
-      const params = new URLSearchParams({ q: query, maxResults: String(Math.min(50, 100 - inspected, Math.max(10, search.limit - matched.length))) });
+    for (let page = 0; page < (incremental ? ceiling : 4) && inspected < ceiling && matched.length < limit; page++) {
+      const params = new URLSearchParams({ q: query, maxResults: String(Math.min(50, ceiling - inspected, Math.max(10, limit - matched.length))) });
       if (pageToken) params.set('pageToken', pageToken);
       const list = await this.gmailFetch<{ messages?: { id: string }[]; nextPageToken?: string }>('/messages?' + params, { signal });
       for (const { id } of list.messages ?? []) {
-        if (matched.length >= search.limit || inspected >= 100) break;
+        if (matched.length >= limit || inspected >= ceiling) {
+          if (incremental) throw new Error('GMAIL_SCAN_LIMIT');
+          break;
+        }
         if (seen.has(id)) continue;
         seen.add(id);
         inspected++;
         const raw = await this.gmailFetch<GmailRawMessage>(`/messages/${encodeURIComponent(id)}?format=full`, { signal });
         const email = this.normalize(raw);
+        search.onMessageScanned?.(Date.parse(email.date));
         if (email.quarantined || email.labels.some((name) => ['SENT', 'DRAFT', 'SPAM', 'TRASH'].includes(name)) ||
             verificationNotice.test(email.subject + '\n' + email.body) || scanOutboundSecrets(email.body)) continue;
         if (search.from_contains && !email.from.toLowerCase().includes(search.from_contains.toLowerCase())) continue;
@@ -256,9 +266,14 @@ export class GmailLiveAdapter implements MailboxAdapter {
           matched.push({ ...email, loadAttachments: () => loading ??= this.loadMessageAttachments(raw, signal) });
         } else matched.push(email);
       }
-      if (!list.nextPageToken || list.nextPageToken === pageToken) break;
+      if (!list.nextPageToken) return matched;
+      if (list.nextPageToken === pageToken) {
+        if (incremental) throw new Error('GMAIL_SCAN_LIMIT');
+        break;
+      }
       pageToken = list.nextPageToken;
     }
+    if (incremental) throw new Error('GMAIL_SCAN_LIMIT');
     return matched;
   }
 

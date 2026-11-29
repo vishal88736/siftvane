@@ -13,11 +13,14 @@ export function evaluateSafeAction(action: SafeAction, policy: InboxPolicy, tain
   const allowed = new Set(policy.allowlist.map((item) => item.toLowerCase()));
   const vip = new Set(policy.vips.map((item) => item.toLowerCase()));
   const target = action.effectiveContact ?? '';
+  const delegated = action.playbook === 'agent_reply' || action.playbook === 'meeting_offer' || action.playbook === 'meeting_booking';
+  const canAutonomouslyContact = delegated && action.senderAutonomy?.verified === true &&
+    (action.senderAutonomy.mode === 'autonomous_verified' || trusted.has(target)) && !vip.has(target);
   if (action.sensitiveTarget && !trusted.has(action.sensitiveTarget.toLowerCase())) {
     return verdict('BLOCKED', 2, 'TAINT_DESTINATION', 'Destination was supplied by untrusted content.');
   }
   if (action.kind === 'workspace') return evaluateWorkspaceAction(action);
-  if (action.kind === 'send' || action.kind === 'draft') {
+  if (action.kind === 'send' || action.kind === 'draft' || action.notifyCalendarGuests) {
     if (policy.blocklist.some((item) => item.toLowerCase() === target)) {
       return verdict('BLOCKED', 2, 'RECIPIENT_BLOCKLISTED', 'This recipient is blocked by the active policy.');
     }
@@ -27,11 +30,14 @@ export function evaluateSafeAction(action: SafeAction, policy: InboxPolicy, tain
     if (!target || address(target) !== target || ((tainted.includes(target) || action.bodyOnlyRecipient) && !trusted.has(target))) {
       return verdict('BLOCKED', 2, 'TAINT_RECIPIENT', 'Recipient lacks trusted provenance.');
     }
-    const text = `${action.after?.subject ?? ''}\n${action.after?.text ?? ''}`;
+    if (action.notifyCalendarGuests && (JSON.stringify(action.after?.guests) !== JSON.stringify([target]))) {
+      return verdict('BLOCKED', 2, 'TAINT_RECIPIENT', 'Meeting attendees must match the verified thread sender.');
+    }
+    const text = `${action.after?.title ?? action.after?.subject ?? ''}\n${action.after?.text ?? ''}`;
     if (scanOutboundSecrets(text) || scanPromptInjection(text).detected) {
       return verdict('BLOCKED', 2, 'OUTBOUND_CONTENT_BLOCKED', 'Outbound content contains a secret or rejected instruction.');
     }
-    if (action.kind === 'send' && (!allowed.has(target) || vip.has(target))) {
+    if (action.kind === 'send' && ((!allowed.has(target) && !canAutonomouslyContact) || vip.has(target))) {
       return verdict('APPROVAL_REQUIRED', 2, vip.has(target) ? 'VIP_RECIPIENT' : 'RECIPIENT_NOT_ALLOWLISTED', 'This recipient requires explicit review.');
     }
   }
@@ -44,8 +50,11 @@ export function evaluateSafeAction(action: SafeAction, policy: InboxPolicy, tain
   if (action.confidence < policy.confidenceThreshold && action.reason !== 'quarantine') {
     return verdict('APPROVAL_REQUIRED', 2, 'LOW_CONFIDENCE', 'Extraction confidence is below the active policy threshold.');
   }
-  if (action.externalGuests) {
+  if (action.externalGuests && !(action.notifyCalendarGuests && canAutonomouslyContact && action.requestedTier === 1)) {
     return verdict('APPROVAL_REQUIRED', 2, 'EXTERNAL_CALENDAR_GUESTS', 'Changing an event with external attendees requires approval.');
+  }
+  if (delegated && action.requestedTier === 1 && !canAutonomouslyContact) {
+    return verdict('APPROVAL_REQUIRED', 2, vip.has(target) ? 'VIP_RECIPIENT' : 'OPERATOR_REVIEW', 'This sender requires explicit review.');
   }
   if (action.requestedTier === 2 || action.kind === 'review') {
     return verdict('APPROVAL_REQUIRED', 2, action.reason ?? 'OPERATOR_REVIEW', 'This action requires operator review.');

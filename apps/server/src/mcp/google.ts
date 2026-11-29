@@ -1,3 +1,4 @@
+import { PlannerFailure } from '../platform/llmPlanner.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inboxCalendarSchema, inboxPolicySchema, scanOutboundSecrets, scanPromptInjection, verificationNotice, type EphemeralEmail } from '@siftvane/shared';
@@ -74,7 +75,7 @@ export function createInboxMcpServer(args: {
           error === 'GOOGLE_PHOTOS_SETUP_REQUIRED' ? 'Complete Google Photos setup on the connected Google account.' :
           error === 'PHOTOS_PICKER_SELECTION_REQUIRED' ? 'Call photos_start_picker, open picker_uri, choose the receipts, then retry.' :
           error === 'GOOGLE_REAUTH_REQUIRED' ? 'Reconnect this inbox in Siftvane Connections.' : undefined;
-        return structured({ error, action }, true);
+        return structured({ error, action, ...(failure instanceof PlannerFailure && failure.issues ? { issues: failure.issues } : {}) }, true);
       }
     })();
   };

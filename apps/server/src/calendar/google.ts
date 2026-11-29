@@ -1,16 +1,18 @@
 import type { InboxCalendarEvent } from '@siftvane/shared';
-import type { Snapshot } from '../inbox/contracts.js';
+import type { CalendarAvailability, Snapshot } from '../inbox/contracts.js';
 import type { GoogleAccounts } from '../auth/google.js';
 import type { CalendarAdapter } from '../mail/inboxAdapter.js';
+import { calendarInstant } from './scheduling.js';
 
 interface GoogleEvent {
   id: string;
   etag?: string;
   summary?: string;
   status?: string;
-  start?: { dateTime?: string };
-  end?: { dateTime?: string };
-  attendees?: { email?: string; self?: boolean }[];
+  transparency?: string;
+  start?: { dateTime?: string; date?: string };
+  end?: { dateTime?: string; date?: string };
+  attendees?: { email?: string; self?: boolean; responseStatus?: string }[];
   extendedProperties?: { private?: Record<string, string> };
 }
 
@@ -79,10 +81,41 @@ export class GoogleCalendar implements CalendarAdapter {
     return this.normalize(await response.json() as GoogleEvent);
   }
 
-  async write(id: string, before: Snapshot, after: Snapshot, signal: AbortSignal) {
+  async availability(start: string, end: string, signal?: AbortSignal): Promise<CalendarAvailability> {
+    const query = new URLSearchParams({
+      timeMin: start, timeMax: end, maxResults: '250', singleEvents: 'true',
+      fields: 'timeZone,nextPageToken,items(id,status,transparency,start,end,attendees(self,responseStatus))',
+    });
+    const busy: CalendarAvailability['busy'] = [];
+    let timeZone: string | undefined;
+    const visited = new Set<string>();
+    for (let page = 0; page < 20; page++) {
+      const response = await this.request('?' + query, { signal });
+      if (!response.ok) throw new Error('CALENDAR_LIST_' + response.status);
+      const result = await response.json() as { timeZone?: string; items?: GoogleEvent[]; nextPageToken?: string };
+      timeZone ??= result.timeZone;
+      if (!timeZone) throw new Error('CALENDAR_TIME_ZONE_UNAVAILABLE');
+      for (const event of result.items ?? []) {
+        if (event.status === 'cancelled' || event.transparency === 'transparent' ||
+          event.attendees?.some((attendee) => attendee.self && attendee.responseStatus === 'declined')) continue;
+        const from = event.start?.dateTime ?? (event.start?.date ? calendarInstant(event.start.date, '00:00', timeZone) : null);
+        const to = event.end?.dateTime ?? (event.end?.date ? calendarInstant(event.end.date, '00:00', timeZone) : null);
+        if (!from || !to || !Number.isFinite(Date.parse(from)) || !(Date.parse(to) > Date.parse(from))) throw new Error('CALENDAR_EVENT_TIME_UNAVAILABLE');
+        busy.push({ id: event.id, start: from, end: to });
+      }
+      if (!result.nextPageToken) return { timeZone, busy };
+      if (visited.has(result.nextPageToken)) break;
+      visited.add(result.nextPageToken);
+      query.set('pageToken', result.nextPageToken);
+    }
+    throw new Error('CALENDAR_WINDOW_TOO_LARGE');
+  }
+
+  async write(id: string, before: Snapshot, after: Snapshot, signal: AbortSignal, notifyGuests = false) {
     const current = before as InboxCalendarEvent | null;
     const target = after as InboxCalendarEvent | null;
-    const suffix = (current ? '/' + encodeURIComponent(id) : '') + '?sendUpdates=none';
+    if (target && !current && !/^[a-v0-9]{5,1024}$/.test(id)) throw new Error('INVALID_GOOGLE_EVENT_ID');
+    const suffix = (current ? '/' + encodeURIComponent(id) : '') + '?sendUpdates=' + (notifyGuests ? 'all' : 'none');
     const patch = target ? {
       ...(!current ? { id } : {}),
       summary: target.title, start: { dateTime: target.start }, end: { dateTime: target.end },

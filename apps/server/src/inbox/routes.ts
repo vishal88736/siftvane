@@ -2,13 +2,15 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { inboxPolicySchema } from '@siftvane/shared';
+import { inboxPolicySchema, scanOutboundSecrets, scanPromptInjection } from '@siftvane/shared';
 import { z, ZodError } from 'zod';
 import type { SiftvaneConfig } from '../config.js';
+import type { ReaderMessage } from '../sandbox/seed.js';
 import { mcpScopes, sandboxMcpOwner, type GoogleAccounts } from '../auth/google.js';
 import type { KillSwitchService } from '../killswitch/service.js';
 import type { Mode, TraceStep } from './contracts.js';
 import type { InboxEngine } from './engine.js';
+import { stripHtml } from './reader.js';
 import { capabilityCounts, threadReplay } from './replay.js';
 import { podScopes } from '../handoffs/service.js';
 import type { PlatformEvent, PlatformService } from '../platform/service.js';
@@ -129,9 +131,14 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       const result = inbox.store.run(id)?.mode === selectedMode(request) ? inbox.briefing(id) : null;
       return result ?? reply.code(404).send({ error: 'RUN_NOT_FOUND' });
     });
-    router.get('/api/inbox/runs', async (request) => ({
-      runs: inbox.store.runs(selectedMode(request)).map((run) => ({ ...run, changesCount: inbox.store.countChanges(run.id) })),
-    }));
+    const pageLimit = z.coerce.number().int().min(1).max(200).default(100);
+    const approvalId = z.string().regex(/^approval_[a-f0-9]{24}_v\d+$/);
+    router.get('/api/inbox/runs', async (request) => {
+      const { limit, before_id } = z.object({ limit: pageLimit, before_id: z.string().uuid().optional() }).strict().parse(request.query);
+      const entries = inbox.store.runs(selectedMode(request), true, limit + 1, before_id);
+      const runs = entries.slice(0, limit).map((run) => ({ ...run, changesCount: inbox.store.countChanges(run.id) }));
+      return { runs, next_before_id: entries.length > limit ? runs.at(-1)!.id : null };
+    });
     router.get('/api/inbox/runs/:id/trace', async (request, reply) => {
       const id = runId(request);
       if (inbox.store.run(id)?.mode !== selectedMode(request)) return reply.code(404).send({ error: 'RUN_NOT_FOUND' });
@@ -149,14 +156,37 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
     });
 
     router.get('/api/inbox/approvals', async (request) => {
-      const { priority } = z.object({ priority: z.enum(['high', 'medium', 'low']).optional() }).parse(request.query);
-      return { approvals: inbox.store.approvals(selectedMode(request)).filter((item) => !priority || item.priority === priority) };
+      const { priority, status, limit, before_id } = z.object({ priority: z.enum(['high', 'medium', 'low']).optional(),
+        status: z.literal('pending').optional(), limit: pageLimit, before_id: approvalId.optional() }).strict().parse(request.query);
+      const entries = inbox.store.approvals(selectedMode(request), undefined,
+        { priority, pending: status === 'pending', limit: limit + 1, beforeId: before_id });
+      const approvals = entries.slice(0, limit).map((item) => ({ ...item,
+        thread_id: item.proposed_action.threadId ?? null,
+        message_id: item.proposed_action.threadId ? item.proposed_action.sourceId : null }));
+      return { approvals, next_before_id: entries.length > limit ? approvals.at(-1)!.approval_id : null };
+    });
+    router.get('/api/inbox/sandbox-mail/:thread', async (request, reply) => {
+      if (selectedMode(request) !== 'sandbox') return reply.code(404).send({ error: 'MAIL_NOT_FOUND' });
+      const { thread } = z.object({ thread: z.string().min(1).max(250) }).parse(request.params);
+      const { message_id } = z.object({ message_id: z.string().min(1).max(250).optional() }).strict().parse(request.query);
+      inbox.guard();
+      const messages = inbox.store.sqlite.prepare(`SELECT body FROM inbox_sandbox_messages
+        WHERE scope IN ('inbox','workspace','history','replies') AND json_extract(body,'$.threadId')=?
+        ORDER BY id=? DESC, rowid DESC LIMIT 50`).all(thread, message_id ?? null)
+        .map((row) => JSON.parse(String(row.body)) as ReaderMessage);
+      const selected = messages.find((item) => item.id === message_id);
+      const clean = (value: string) => scanOutboundSecrets(value) || scanPromptInjection(value).detected
+        ? '[Withheld by inbox safety checks]' : stripHtml(value).slice(0, 8_000);
+      return { messages: (selected ? [selected] : messages.reverse()).map((item) => ({
+        id: item.id, from: clean(item.from), subject: clean(item.subject), text: clean(item.text), received_at: item.receivedAt,
+      })) };
     });
     router.post('/api/inbox/approvals/:id', async (request) => {
-      const { id } = z.object({ id: z.string().regex(/^approval_[a-f0-9]{24}_v\d+$/) }).parse(request.params);
+      const { id } = z.object({ id: approvalId }).parse(request.params);
       const mailEdit = z.object({ subject: z.string().trim().min(1).max(180).regex(/^[^\r\n\0]+$/), text: z.string().trim().min(1).max(2000) }).strict();
       const fields = z.object({
         approve: z.boolean(),
+        delivery: z.enum(['draft', 'send']).optional(),
         calendarEdit: z.object({ start: z.string().datetime({ offset: true }), end: z.string().datetime({ offset: true }) }).strict().optional(),
         edit: mailEdit.optional(),
         batchEdits: z.array(mailEdit).min(1).max(10).optional(),
@@ -164,7 +194,7 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       const item = inbox.store.approval(id);
       if (item?.mode !== selectedMode(request)) throw new Error('APPROVAL_NOT_AVAILABLE');
       if (item.triggered_rule_id === 'AGENT_LOOP_PREVENTED') authorizePodOperator(request);
-      const handle = inbox.resolveApproval(id, fields.approve, fields.edit, fields.calendarEdit, fields.batchEdits);
+      const handle = inbox.resolveApproval(id, fields.approve, fields.edit, fields.calendarEdit, fields.batchEdits, fields.delivery);
       const run = handle ? await handle.done : null;
       return { approval: inbox.store.approval(id), run };
     });

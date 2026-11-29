@@ -246,9 +246,11 @@ export class InboxStore {
     return row ? decode(row) : null;
   }
 
-  runs(mode: Mode, includeObservations = true): RunRecord[] {
+  runs(mode: Mode, includeObservations = true, limit = 100, beforeId?: string): RunRecord[] {
     return rows(this.sqlite.prepare(`SELECT body FROM inbox_runs WHERE mode=?
-      AND (? OR json_extract(body,'$.trigger') NOT LIKE 'mcp.%') ORDER BY rowid DESC LIMIT 100`).all(mode, Number(includeObservations)));
+      AND (? OR json_extract(body,'$.trigger') NOT LIKE 'mcp.%')
+      AND (? IS NULL OR rowid < (SELECT rowid FROM inbox_runs WHERE id=? AND mode=?))
+      ORDER BY rowid DESC LIMIT ?`).all(mode, Number(includeObservations), beforeId ?? null, beforeId ?? null, mode, limit));
   }
 
   addStep(step: TraceStep, index: number) {
@@ -285,6 +287,12 @@ export class InboxStore {
 
   action(id: string): Claim | null {
     const row = this.sqlite.prepare('SELECT body FROM inbox_actions WHERE id=?').get(id);
+    return row ? decode<Claim>(row) : null;
+  }
+
+  latestClaim(dedupeKey: string): Claim | null {
+    const row = this.sqlite.prepare("SELECT body FROM inbox_actions WHERE id=? OR json_extract(body,'$.dedupeKey')=? ORDER BY rowid DESC LIMIT 1")
+      .get(dedupeKey, dedupeKey);
     return row ? decode<Claim>(row) : null;
   }
 
@@ -325,14 +333,38 @@ export class InboxStore {
     return row ? decode(row) : null;
   }
 
-  approvals(mode: Mode, runId?: string): Attention[] {
-    const result = runId
-      ? this.sqlite.prepare('SELECT body FROM inbox_approvals WHERE run_id=? ORDER BY rowid DESC').all(runId)
-      : this.sqlite.prepare('SELECT body FROM inbox_approvals ORDER BY rowid DESC LIMIT 200').all();
-    return rows<Attention>(result).filter((approval) => approval.mode === mode).map((approval) => {
-      if (approval.status === 'PENDING' && Date.parse(approval.expires_at) <= Date.now()) return { ...approval, status: 'EXPIRED' };
-      return approval;
-    });
+  approvals(mode: Mode, runId?: string, filter: { limit?: number; beforeId?: string; priority?: string; pending?: boolean } = {}): Attention[] {
+    const { limit = 200, beforeId = null, priority = null, pending = false } = filter;
+    const at = new Date().toISOString();
+    const result = this.sqlite.prepare(`SELECT body FROM inbox_approvals WHERE json_extract(body,'$.mode')=?
+      AND (? IS NULL OR run_id=?)
+      AND (? IS NULL OR json_extract(body,'$.priority')=?)
+      AND (?=0 OR status='PENDING' AND json_extract(body,'$.expires_at')>?)
+      AND (? IS NULL OR rowid < (SELECT rowid FROM inbox_approvals WHERE id=? AND json_extract(body,'$.mode')=?))
+      ORDER BY rowid DESC LIMIT ?`).all(mode, runId ?? null, runId ?? null, priority, priority, Number(pending), at,
+        beforeId, beforeId, mode, runId ? -1 : limit);
+    return rows<Attention>(result).map((approval) =>
+      approval.status === 'PENDING' && approval.expires_at <= at ? { ...approval, status: 'EXPIRED' } : approval);
+  }
+
+  staleApproval(at: number): Attention | null {
+    const row = this.sqlite.prepare(`SELECT body FROM inbox_approvals WHERE status='EXECUTING'
+      AND coalesce(unixepoch(json_extract(body,'$.execution_started_at')), unixepoch(json_extract(body,'$.expires_at'))-86400) <= ?
+      ORDER BY rowid LIMIT 1`).get(Math.floor(at / 1000) - 60);
+    return row ? decode<Attention>(row) : null;
+  }
+
+  approvalClaims(approval: Attention): Claim[] {
+    if (approval.execution_run_ids?.length) return approval.execution_run_ids.flatMap((id) => this.actions(id));
+    return rows<Claim>(this.sqlite.prepare(`SELECT a.body FROM inbox_actions a JOIN inbox_runs r ON r.id=a.run_id
+      WHERE r.mode=? AND json_extract(r.body,'$.trigger')=? ORDER BY a.rowid`).all(approval.mode, 'approval:' + approval.approval_id));
+  }
+
+  meetingApprovals(mode: Mode): Attention[] {
+    return rows<Attention>(this.sqlite.prepare(`SELECT body FROM inbox_approvals WHERE json_extract(body,'$.mode')=?
+      AND json_extract(body,'$.proposed_action.playbook') IN ('meeting_offer', 'meeting_booking') ORDER BY rowid DESC`).all(mode))
+      .map((approval) => approval.status === 'PENDING' && Date.parse(approval.expires_at) <= Date.now()
+        ? { ...approval, status: 'EXPIRED' } : approval);
   }
 
   addApproval(approval: Attention) {

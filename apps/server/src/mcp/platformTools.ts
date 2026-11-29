@@ -1,3 +1,4 @@
+import { autonomyModes, type AutonomyMode } from '@siftvane/shared';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mcpScopes, type GoogleAccounts, type GoogleCapability, type McpGrant } from '../auth/google.js';
@@ -68,6 +69,7 @@ export function registerPlatformTools(server: McpServer, args: {
       agent_name: z.string().trim().max(80).optional(),
       services: z.array(z.enum(services)).max(6).optional(),
       schedule_mode: z.enum(['one_shot', 'continuous', 'daily', 'weekly']).optional(),
+      autonomy_mode: z.enum(autonomyModes).optional(),
       interval_seconds: z.number().int().min(60).max(604_800).optional(),
       auto_switch: z.boolean().default(true),
       source_cli: z.enum(['codex-cli', 'claude-code', 'cursor', 'cline']).optional(),
@@ -75,7 +77,7 @@ export function registerPlatformTools(server: McpServer, args: {
     }, (input) => workflow('provision_and_run_agent', 'agent:manage', async () => {
       const result = await missions.provision({
         userId: grant.userId, inboxId: grant.inboxId, instruction: input.user_instruction, agentName: input.agent_name, services: input.services,
-        scheduleMode: input.schedule_mode, intervalSeconds: input.interval_seconds, autoSwitch: input.auto_switch,
+        scheduleMode: input.schedule_mode, autonomyMode: input.autonomy_mode, intervalSeconds: input.interval_seconds, autoSwitch: input.auto_switch,
         sourceCli: detectSourceCli(client(), input.source_cli), switchedBy: 'cli_auto',
         authorize: (compiled, needed) => {
           // The backend agent can never exceed what this token itself may do.
@@ -87,6 +89,9 @@ export function registerPlatformTools(server: McpServer, args: {
           const program = compiled.plan.params.program;
           if (program) {
             requireToken(program.flatMap(genericStepScopes));
+            if (input.autonomy_mode && input.autonomy_mode !== 'approval' && program.some((step) => step.op === 'mail.draft_replies')) {
+              requireToken(['mail:send']);
+            }
             compiled.plan.params.mcp_scopes = mcpScopes.filter((scope) => grant.scopes.includes(scope));
           }
           requireLive(needed);
@@ -129,6 +134,69 @@ export function registerPlatformTools(server: McpServer, args: {
       logs: platform.logs(grant.userId, { agentId: agent_id, service, limit }),
     };
   }));
+
+  const scopedAgent = (id: string) => {
+    const agent = platform.ownedAgent(grant.userId, id);
+    if (agent.inbox_id !== grant.inboxId || agent.state.interactive || agent.status === 'archived') throw new Error('AGENT_NOT_AVAILABLE');
+    return agent;
+  };
+  const authorizeSchedule = (agent: ReturnType<typeof scopedAgent>, autonomy: AutonomyMode) => {
+    const program = agent.workflow_plan.params.program ?? [];
+    requireToken(program.flatMap(genericStepScopes));
+    if (autonomy !== 'approval' && program.some((step) => step.op === 'mail.draft_replies')) {
+      requireToken(['mail:send']);
+      if (agent.source_cli !== 'web' && !agent.workflow_plan.params.mcp_scopes?.includes('mail:send')) throw new Error('MCP_SCOPE_REQUIRED');
+    }
+  };
+  const auditLifecycle = async (tool: string, agent: ReturnType<typeof scopedAgent>) => {
+    const runId = await inbox.recordMcpRead(mode, caller(tool), {
+      agent_id: agent.id, status: agent.status, schedule_mode: agent.schedule_mode,
+      interval_seconds: agent.interval_seconds, autonomy_mode: agent.autonomy_mode,
+    }, undefined, true);
+    const trace = inbox.store.trace(runId);
+    platform.log({ userId: grant.userId, agentId: agent.id, runId, service: 'system', action: tool,
+      input: agent.id, output: agent.status + ' · ' + agent.schedule_mode, verdict: 'ALLOW_TIER_0',
+      ruleId: 'MCP_SCOPED_CONTROL', verified: true, traceStepHash: trace.steps.find((step) => step.stage === 'CHECK')?.step_hash });
+    return { agent_id: agent.id, status: agent.status, schedule_mode: agent.schedule_mode, interval_seconds: agent.interval_seconds,
+      autonomy_mode: agent.autonomy_mode, next_run_at: agent.next_run_at, run_id: runId };
+  };
+  const agentInput = { agent_id: z.string().uuid() };
+  server.tool('pause_agent', 'Stop this agent’s scheduled runs until resumed.', agentInput,
+    ({ agent_id }) => workflow('pause_agent', 'agent:manage', () => {
+      const agent = scopedAgent(agent_id);
+      if (!['active', 'input_required'].includes(agent.status)) throw new Error('AGENT_NOT_RUNNING');
+      return auditLifecycle('pause_agent', missions.stopAgent(agent, false));
+    }));
+  server.tool('resume_agent', 'Resume an agent and run it on its saved schedule.', agentInput,
+    ({ agent_id }) => workflow('resume_agent', 'agent:manage', () => {
+      const agent = scopedAgent(agent_id);
+      authorizeSchedule(agent, agent.autonomy_mode);
+      return auditLifecycle('resume_agent', missions.resumeAgent(agent));
+    }));
+  server.tool('cancel_agent', 'Archive an agent and reject its pending approvals.', agentInput,
+    ({ agent_id }) => workflow('cancel_agent', 'agent:manage', () => auditLifecycle('cancel_agent', missions.stopAgent(scopedAgent(agent_id), true))));
+  server.tool('update_agent_schedule', 'Set the interval, recurrence, and optional sender autonomy of an existing agent.', {
+    ...agentInput, schedule_mode: z.enum(['one_shot', 'continuous', 'daily', 'weekly']),
+    interval_seconds: z.number().int().min(60).max(604_800).optional(), autonomy_mode: z.enum(autonomyModes).optional(),
+  }, (input) => workflow('update_agent_schedule', 'agent:manage', () => {
+    const agent = scopedAgent(input.agent_id);
+    authorizeSchedule(agent, input.autonomy_mode ?? agent.autonomy_mode);
+    return auditLifecycle('update_agent_schedule', missions.updateAgentSchedule(agent, input.schedule_mode, input.interval_seconds, input.autonomy_mode));
+  }));
+  server.tool('get_run_trace', 'Inspect the ordered trace, verification, and model usage for a run in this inbox.', {
+    run_id: z.string().uuid(),
+  }, ({ run_id }) => workflow('get_run_trace', 'agent:manage', async () => {
+    const run = inbox.store.run(run_id);
+    if (run?.mode !== mode) throw new Error('RUN_NOT_AVAILABLE');
+    const trace = inbox.store.trace(run_id);
+    const control = trace.steps.some((step) => step.stage === 'POLICY' && step.detail.rule_id === 'MCP_SCOPED_CONTROL');
+    const agentId = run.trigger.startsWith('agent:') ? run.trigger.slice('agent:'.length) :
+      control ? trace.steps.find((step) => step.stage === 'CHECK')?.detail.agent_id : undefined;
+    if (typeof agentId === 'string' && platform.ownedAgent(grant.userId, agentId).inbox_id !== grant.inboxId) {
+      throw new Error('RUN_NOT_AVAILABLE');
+    }
+    return { run, ...trace };
+  }, { run_id }));
 
   const direct = <T>(tool: string, scope: string, needed: Service[], work: Parameters<MissionRunner['direct']>[2], sourceCli?: string) =>
     workflow(tool, scope, async () => {
@@ -195,7 +263,7 @@ export function registerPlatformTools(server: McpServer, args: {
   }));
 
   server.tool('sheets_update_cells', 'Update a rectangular A1 range in one sheet tab, for example totals, status columns, or winner flags.', {
-    title, sheet_name: segment, range: z.string().regex(/^[A-Za-z]\d{1,4}(?::[A-Za-z]\d{1,4})?$/), values: z.array(z.array(cell).max(26)).min(1).max(100),
+    title, sheet_name: segment, range: z.string().regex(/^[A-Za-z]{1,3}\d{1,4}(?::[A-Za-z]{1,3}\d{1,4})?$/), values: z.array(z.array(cell).max(26)).min(1).max(100),
   }, (input) => direct('sheets_update_cells', 'workspace:write', ['sheets'], async (ops) => {
     const result = await ops.updateCells(input.title, input.sheet_name, input.range, input.values);
     return { verified: result.verified, decision: result.decision, policy_rule_id: result.ruleId, spreadsheet: artifactView(result.artifactId) };
