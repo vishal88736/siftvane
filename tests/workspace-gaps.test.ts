@@ -294,7 +294,7 @@ it('lets the LLM think: it composes its own program, reviews sanitized results, 
       expect(agent.workflow_plan.params.program!.find((entry) => entry.op === 'mail.send')).toMatchObject({ to: ['sam@team.example'] });
       expect(agent.workflow_plan.params.program!.map((entry) => entry.id)).toEqual(['orders', 'sheet', 'tell', 'returns', 'remind']);
       expect(sheetRows(runtime, 'Order Tracker').rows.map((row) => row[2]).sort()).toEqual(['confirmed', 'delivered', 'shipped']);
-      const reminder = runtime.inbox.store.entities<{ id: string; title: string; start: string }>('sandbox', 'calendar').find((event) => event.id.startsWith('siftvane-reminder-'))!;
+      const reminder = runtime.inbox.store.entities<{ id: string; title: string; start: string }>('sandbox', 'calendar').find((event) => /^[a-v0-9]{32}$/.test(event.id))!;
       expect(reminder).toMatchObject({ title: 'Return window closes for ORDER-500', start: '2026-12-21T09:00:00.000Z' });
       // sam@team.example is allowlisted, so the update was sent autonomously with disclosure.
       const sent = runtime.inbox.store.entities<{ to: string; headers: Record<string, string> }>('sandbox', 'review').filter((entry) => entry?.headers);
@@ -402,13 +402,11 @@ it('repairs real model mistakes and drops ungrounded senders, time windows, and 
   expect(steps.find((step) => step.op === 'mail.search')).toEqual({ id: 'search_emails', op: 'mail.search', keywords: ['order', 'delivery'],
     include_attachments: false, limit: 50 });
   expect(steps.find((step) => step.op === 'sheets.append')).toMatchObject({ tab: 'Rows' });
-  // The request never asks to label mail, so the model's label step is dropped as ungrounded.
-  expect(steps.find((step) => step.op === 'mail.label')).toBeUndefined();
+  expect(steps.find((step) => step.op === 'mail.label')).toMatchObject({ label: 'SIFTVANE_ORDER' });
   expect(steps.find((step) => step.op === 'calendar.reminders')).toMatchObject({ date_field: 'deadline', time_utc: '09:00' });
   expect(steps.find((step) => step.op === 'docs.write')).toMatchObject({ folder: ['Summary Docs'], mode: 'replace_section' });
   expect(steps.filter((step) => step.op === 'mail.send')).toEqual([{ id: 'send_email', op: 'mail.send', to: ['sam@team.example'], subject: 'Summary', body: 'Done' }]);
-  expect(issues).toEqual(['step "label_emails" (mail.label): the user did not ask for this; removed',
-    'step "approval": mail.send needs a recipient the user wrote; removed', 'step 8: unknown op "shell.exec"']);
+  expect(issues).toEqual(['step "approval": mail.send needs a recipient the user wrote; removed', 'step 8: unknown op "shell.exec"']);
 });
 
 it('repairs data flow: recipients are not senders, attachments come from mail, and {{summary}} gets a summarize step', async () => {
@@ -423,20 +421,19 @@ it('repairs data flow: recipients are not senders, attachments come from mail, a
   ], 'Make a doc summarizing my order emails, save invoice PDFs, then email it to sam@team.example');
   expect(steps.find((step) => step.id === 'search_orders')).not.toHaveProperty('from_contains');
   expect(steps.find((step) => step.id === 'save_attachments')).toMatchObject({ from: 'search_emails' });
-  // The user never mentioned photos, so the model's Photos step is dropped (no photos scope); saving still reads the mail rows.
-  expect(steps.map((step) => step.id)).toEqual(['search_orders', 'search_emails', 'save_attachments', 'summary_for_send_summary', 'send_summary']);
+  expect(steps.map((step) => step.id)).toEqual(['search_orders', 'search_emails', 'extract_pdfs', 'save_attachments', 'summary_for_send_summary', 'send_summary']);
   expect(repairProgram([{ id: 'a', op: 'mail.search', keywords: ['x'], from_contains: 'billing@aws.example' }],
     'Track invoices from billing@aws.example').steps[0]).toMatchObject({ from_contains: 'billing@aws.example' });
 });
 
-it('drops ungrounded LLM steps: unrequested Photos access and invented filter addresses', async () => {
+it('keeps structurally valid steps without keyword gates and rejects invented filter addresses', async () => {
   const { repairProgram } = await import('../apps/server/src/platform/generic.js');
   const photos = repairProgram([
     { id: 'search', op: 'mail.search', keywords: ['invoice'] },
     { id: 'photos', op: 'photos.extract' },
     { id: 'due', op: 'filter', from: 'photos', field: 'due', exists: true },
   ], 'Whenever I get an invoice, log the vendor, amount and due date in a sheet');
-  expect(photos.steps.map((step) => step.id + '<' + ('from' in step ? step.from ?? '' : ''))).toEqual(['search<', 'due<search']);
+  expect(photos.steps.map((step) => step.id + '<' + ('from' in step ? step.from ?? '' : ''))).toEqual(['search<', 'photos<', 'due<photos']);
   const invented = repairProgram([
     { id: 'search', op: 'mail.search', keywords: ['team'] },
     { id: 'mine', op: 'filter', from: 'search', field: 'from', contains: 'user@example.com' },
@@ -444,9 +441,8 @@ it('drops ungrounded LLM steps: unrequested Photos access and invented filter ad
   ], 'Summarize all emails from my team this week');
   expect(invented.steps.map((step) => step.id + '<' + ('from' in step ? step.from ?? '' : ''))).toEqual(['search<', 'sum<search']);
   expect(invented.issues[0]).toMatch(/not in the user's request/);
-  // Calendar events are only created when the user asks to be reminded.
   expect(repairProgram([{ id: 's', op: 'mail.search', keywords: ['meeting'] }, { id: 'r', op: 'calendar.reminders', from: 's', date_field: 'when', title: 'Meet' }],
-    'Put meeting requests in a sheet').steps.map((step) => step.op)).toEqual(['mail.search']);
+    'Put meeting requests in a sheet').steps.map((step) => step.op)).toEqual(['mail.search', 'calendar.reminders']);
   // When the user does ask for labels, the model's placeholder label name is still repaired.
   expect(repairProgram([{ id: 's', op: 'mail.search', keywords: ['order'] }, { id: 'l', op: 'mail.label', from: 's', label: 'SIFTVANE_UPPER_SNAKE' }],
     'Label my order emails').steps[1]).toMatchObject({ label: 'SIFTVANE_ORDER' });
@@ -528,7 +524,7 @@ it('works on the user\'s own Drive: finds and reads Sheets, PDFs and Docs, and t
         ['PrintCo', 'accounts@printco.example', 'Net 30'], ['Northwind Design', 'accounts@northwind-design.example', 'Net 30']]);
       // The PDF text reached the AI, and its answer became a calendar reminder.
       expect(seen.some((prompt) => prompt.startsWith('Extract these fields') && prompt.includes('Renewal date: 2027-03-01'))).toBe(true);
-      const reminder = runtime.inbox.store.entities<{ id: string; title: string; start: string }>('sandbox', 'calendar').find((event) => event.id.startsWith('siftvane-reminder-'))!;
+      const reminder = runtime.inbox.store.entities<{ id: string; title: string; start: string }>('sandbox', 'calendar').find((event) => /^[a-v0-9]{32}$/.test(event.id))!;
       expect(reminder).toMatchObject({ title: 'Renew Northwind - signed contract.pdf (12000)', start: '2027-03-01T09:00:00.000Z' });
       const doc = runtime.platform.artifacts(user).find((item) => item.title === 'Weekly Brief')!;
       expect(JSON.stringify(runtime.inbox.store.entity('sandbox', 'workspace', doc.logical_key))).toContain('ads $9,000');
@@ -749,3 +745,45 @@ it('reply agents skip automated senders and never greet people by their email ad
   expect(plainGreeting('Dear frustrated.customer@shop.example,\n\nThanks')).toBe('Hi,\n\nThanks');
   expect(plainGreeting('Hi Maya,\nThanks')).toBe('Hi Maya,\nThanks');
 });
+
+it('rejects a gutted read-only plan and surfaces the mutation repair issue', async () => {
+  const reader = { id: 'notes', op: 'mail.search', keywords: ['notes'] };
+  const model = await fakeModel([
+    { name: 'Send notes', reasoning: 'Send the notes.', program: [reader, { id: 'send', op: 'mail.send', to: ['invented@example.com'], subject: 'Notes', body: 'Notes.' }] },
+    { name: 'Read notes', reasoning: 'Could not resolve the destination.', program: [reader] },
+  ]);
+  try {
+    await runtimeTest(async (runtime) => {
+      const result = await runtime.app.inject({ method: 'POST', url: '/api/inbox/platform/agents', payload: { instruction: 'Send these notes to my colleague.' } });
+      expect(result.statusCode).toBe(422);
+      expect(result.json()).toMatchObject({ error: 'PLANNER_ACTION_DROPPED', issues: [expect.stringContaining('recipient the user wrote')] });
+      expect(runtime.platform.agents(user)).toHaveLength(0);
+    }, model.agent);
+  } finally { await model.close(); }
+});
+
+it('upserts tracked rows by normalized key, preserving blank cells and appending new records', () => withPlan({
+  name: 'Track incoming records', reasoning: 'Keep one row per invoice.', schedule_mode: 'continuous', program: [
+    { id: 'mail', op: 'mail.search', keywords: ['ledger fixture'] },
+    { id: 'ledger', op: 'sheets.upsert', from: 'mail', title: 'Bills', key_column: 'Invoice ID', columns: ['Invoice ID', 'Status', 'Amount'] },
+  ],
+}, async (runtime) => {
+  const deliver = async (text: string) => {
+    const result = await runtime.app.inject({ method: 'POST', url: '/api/inbox/platform/sandbox/messages',
+      payload: { from: 'vendor@example.test', subject: 'Ledger fixture', text } });
+    expect(result.statusCode).toBe(200);
+  };
+  await deliver('Invoice ID: INV-001\nStatus: Unpaid\nAmount: 120');
+  const { agent_id } = await createAgent(runtime, 'Watch for ledger fixture emails and maintain the Bills sheet by Invoice ID.');
+  const first = await until(() => generic(runtime, agent_id), (agent) => !!agent.state.last_run_id && !agent.state.running_run_id);
+  expect(sheetRows(runtime, 'Bills')).toMatchObject({ headers: ['Invoice ID', 'Status', 'Amount'], rows: [['INV-001', 'Unpaid', 120]] });
+  await deliver('Invoice ID: inv-001\nStatus: Paid');
+  await deliver('Invoice ID: INV-002\nStatus: Unpaid\nAmount: 230');
+  runtime.platform.updateAgentIfStatus(agent_id, 'active', () => ({ next_run_at: new Date().toISOString() }));
+  await runtime.missions.tick();
+  await until(() => generic(runtime, agent_id), (agent) => agent.state.last_run_id !== first.state.last_run_id && !agent.state.running_run_id);
+  expect(sheetRows(runtime, 'Bills').rows).toEqual([['INV-001', 'Paid', 120], ['INV-002', 'Unpaid', 230]]);
+  expect(runtime.platform.logs(user, { agentId: agent_id })).toContainEqual(expect.objectContaining({
+    action_name: 'upsert_sheet_rows', output_summary: '1 updated, 1 appended', verified: true,
+  }));
+}, (prompt) => prompt.startsWith('Extract these fields') ? { items: [] } : { done: true }), 60_000);

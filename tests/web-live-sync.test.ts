@@ -8,6 +8,7 @@ import { Client } from '../apps/server/node_modules/@modelcontextprotocol/sdk/di
 import { StreamableHTTPClientTransport } from '../apps/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js';
 import { expect, it } from 'vitest';
 import { createSiftvaneApp } from '../apps/server/src/app.js';
+import { sandboxMcpOwner } from '../apps/server/src/auth/google.js';
 import { fakeModel } from './support/fakeModel.js';
 
 // What the AI plans for each request in this walkthrough (a fake model returns them in order).
@@ -162,12 +163,12 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     cdp = await Cdp.connect(endpoint);
     await cdp.attach(origin + '/#agents');
     const page = cdp;
-    await until('agents view', () => page.evaluate<string>('document.body.innerText'), (text) => text.includes('Create an agent') && text.includes('Active agent'), 90_000);
+    await until('agents view', () => page.evaluate<string>('document.body?.innerText ?? ""'), (text) => text.includes('Create an agent') && text.includes('Active agent'), 90_000);
     await until('Siftvane sidebar brand', () => page.evaluate<boolean>(`(() => {
       const brand = document.querySelector('.inbox-brand');
       return brand?.textContent?.trim() === 'Siftvane' && brand.querySelector('img')?.naturalWidth > 0;
     })()`), Boolean);
-    await until('live SSE connection', () => page.evaluate<string>('document.body.innerText'), (text) => /Status\s*Ready/.test(text), 30_000);
+    await until('live SSE connection', () => page.evaluate<string>('document.body?.innerText ?? ""'), (text) => /Status\s*Ready/.test(text), 30_000);
 
     const minted = await runtime.app.inject({ method: 'POST', url: '/api/inbox/mcp-tokens', payload: { inbox_id: 'sandbox',
       scopes: ['mail:read', 'attachment:extract', 'mail:send', 'mail:label', 'calendar:propose', 'agent:manage', 'workspace:write', 'photos:read'] } });
@@ -192,6 +193,19 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     expect(synced.text).toContain('Scan my email for daily invoices');
     expect(synced.text).toContain('Invoice Log');
     expect(synced.text).toMatch(/ALLOW TIER 0/);
+
+    for (let index = 1; index <= 51; index++) {
+      runtime.platform.log({ userId: sandboxMcpOwner, agentId: first.agent_id, runId: null, service: 'gmail',
+        action: 'read_fixture', input: 'Sandbox mail', output: 'Receipt ' + index, verdict: 'ALLOW_TIER_0', ruleId: 'FIXTURE',
+        verified: true, threadId: 'r-lunch', messageId: 'ask-lunch' });
+    }
+    await until('first page of agent logs', view, (state) => state.logs === 50 && state.text.includes('Load more'));
+    await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent === 'Load more').click()`);
+    await until('older agent logs', view, (state) => state.logs > 50 && state.text.includes('Receipt 1'));
+    await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Preview mail')).click()`);
+    await until('linked mail', () => page.evaluate<string>(`document.querySelector('dialog[open]')?.innerText ?? ''`),
+      (text) => text.includes('Lunch Thursday?'));
+    await page.evaluate(`document.querySelector('dialog[open] button').click()`);
 
     // 2. A second CLI agent and a manual CLI switch update the switcher and timeline in real time.
     const second = payload(await client.callTool({ name: 'provision_and_run_agent', arguments: {

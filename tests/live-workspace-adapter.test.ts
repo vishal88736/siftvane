@@ -20,6 +20,8 @@ function fakeGoogle() {
   const files = new Map<string, File>();
   const sheets = new Map<string, Map<string, unknown[][]>>();
   const docs = new Map<string, Paragraph[]>();
+  const docBatches: Array<{ requests: Array<Record<string, any>>; writeControl?: { requiredRevisionId: string } }> = [];
+  const gridColumns = new Map<string, Map<string, number>>();
   const calls: Array<{ capability: GoogleCapability; method: string; url: string }> = [];
   let rejectValues = false;
   let next = 0;
@@ -27,11 +29,12 @@ function fakeGoogle() {
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   const docBody = (paragraphs: Paragraph[]) => {
     let index = 1;
-    const content = [...paragraphs, { text: '', style: 'NORMAL_TEXT' }].map((paragraph) => {
+    const content = (paragraphs.length ? paragraphs : [{ text: '', style: 'NORMAL_TEXT' }]).map((paragraph) => {
+      const startIndex = index;
       index += paragraph.text.length + 1;
-      return { endIndex: index, paragraph: { paragraphStyle: { namedStyleType: paragraph.style }, elements: [{ textRun: { content: paragraph.text + '\n' } }] } };
+      return { startIndex, endIndex: index, paragraph: { paragraphStyle: { namedStyleType: paragraph.style }, elements: [{ textRun: { content: paragraph.text + '\n' } }] } };
     });
-    return { body: { content: [{ endIndex: 1 }, ...content] } };
+    return { revisionId: 'fixture-revision', body: { content: [{ endIndex: 1 }, ...content] } };
   };
   const api = async (_inbox: string, capability: GoogleCapability, raw: string, guard: () => void, init: RequestInit = {}) => {
     guard();
@@ -78,30 +81,50 @@ function fakeGoogle() {
       if (segments.length === 2 && method === 'POST') {
         const sheetId = id();
         files.set(sheetId, { id: sheetId, name: body.properties.title, mimeType: 'application/vnd.google-apps.spreadsheet', parents: ['root'], trashed: false });
-        sheets.set(sheetId, new Map(body.sheets.map((sheet: { properties: { title: string } }) => [sheet.properties.title, []])));
+        sheets.set(sheetId, new Map(body.sheets.map(({ properties }: { properties: { title: string } }) => [properties.title, []])));
+        gridColumns.set(sheetId, new Map(body.sheets.map(({ properties }: { properties: { title: string; gridProperties?: { columnCount: number } } }) =>
+          [properties.title, properties.gridProperties?.columnCount ?? 26])));
         return json({ spreadsheetId: sheetId });
       }
       const sheetId = decodeURIComponent(segments[2].split(':')[0]);
       const book = sheets.get(sheetId)!;
+      const widths = gridColumns.get(sheetId)!;
       if (segments[2].endsWith(':batchUpdate')) {
-        for (const request of body.requests) book.set(request.addSheet.properties.title, []);
+        for (const request of body.requests) {
+          if (request.addSheet) {
+            const { title, gridProperties } = request.addSheet.properties;
+            book.set(title, []);
+            widths.set(title, gridProperties?.columnCount ?? 26);
+          } else if (request.appendDimension?.dimension === 'COLUMNS') {
+            const title = [...book.keys()][request.appendDimension.sheetId];
+            widths.set(title, widths.get(title)! + request.appendDimension.length);
+          }
+        }
         return json({});
       }
-      if (segments.length === 3) return json({ sheets: [...book.keys()].map((title) => ({ properties: { title } })) });
+      if (segments.length === 3) return json({ sheets: [...book.keys()].map((title, sheetId) => ({
+        properties: { title, sheetId, gridProperties: { rowCount: 1000, columnCount: widths.get(title) } },
+      })) });
       if (segments[4] === 'values:batchGet' || segments[3] === 'values:batchGet') {
         expect(url.searchParams.get('valueRenderOption')).toBe('UNFORMATTED_VALUE');
-        return json({ valueRanges: url.searchParams.getAll('ranges').map((range) => ({ values: book.get(/^'(.+)'!/.exec(range)![1].replace(/''/g, "'")) })) });
+        return json({ valueRanges: url.searchParams.getAll('ranges').map((range) => ({ values: book.get(/^'(.+)'(?:!.*)?$/.exec(range)![1].replace(/''/g, "'")) })) });
       }
       if (segments[3] === 'values:batchUpdate' && method === 'POST') {
         if (rejectValues) { rejectValues = false; return json({ error: { code: 503 } }, 503); }
         expect(body.valueInputOption).toBe('RAW');
         for (const update of body.data) {
           const [, sheet, start] = /^'(.+)'!A(\d+)$/.exec(update.range)!;
-          const table = book.get(sheet.replace(/''/g, "'"))!;
+          const title = sheet.replace(/''/g, "'");
+          const table = book.get(title)!;
+          expect(update.values.every((row: unknown[]) => row.length <= widths.get(title)!)).toBe(true);
           update.values.forEach((values: unknown[], offset: number) => {
             const index = Number(start) - 1 + offset;
             while (table.length <= index) table.push([]);
-            for (const [column, value] of values.entries()) if (value !== null) table[index][column] = value;
+            for (const [column, value] of values.entries()) {
+              if (value === null) continue;
+              while (table[index].length < column) table[index].push('');
+              table[index][column] = value;
+            }
             while (table[index].at(-1) === '') table[index].pop();
           });
           while (table.at(-1)?.length === 0) table.pop();
@@ -119,29 +142,50 @@ function fakeGoogle() {
       }
       const docId = decodeURIComponent(segments[2].split(':')[0]);
       if (segments[2].endsWith(':batchUpdate')) {
-        let paragraphs = docs.get(docId)!;
-        let text = '';
-        const styles: Array<[number, number, string]> = [];
+        docBatches.push(body);
+        const paragraphs = docs.get(docId)!;
+        const characters = (paragraphs.length ? paragraphs : [{ text: '', style: 'NORMAL_TEXT' }]).flatMap(({ text, style }) =>
+          (text + '\n').split('').map((value) => ({ value, style })));
         for (const request of body.requests) {
-          if (request.deleteContentRange) paragraphs = [];
-          if (request.insertText) text = request.insertText.text;
-          if (request.updateParagraphStyle) styles.push([request.updateParagraphStyle.range.startIndex, request.updateParagraphStyle.range.endIndex,
-            request.updateParagraphStyle.paragraphStyle.namedStyleType]);
+          if (request.deleteContentRange) {
+            const { startIndex, endIndex } = request.deleteContentRange.range;
+            expect(endIndex).toBeLessThanOrEqual(characters.length);
+            characters.splice(startIndex - 1, endIndex - startIndex);
+          }
+          if (request.insertText) {
+            const position = request.insertText.location.index - 1;
+            const style = characters[position]?.style ?? 'NORMAL_TEXT';
+            characters.splice(position, 0, ...request.insertText.text.split('').map((value: string) => ({ value, style })));
+          }
+          if (request.updateParagraphStyle) {
+            const { range: { startIndex, endIndex }, paragraphStyle: { namedStyleType } } = request.updateParagraphStyle;
+            let lineStart = 0;
+            characters.forEach((character, index) => {
+              if (character.value !== '\n') return;
+              if (lineStart < endIndex - 1 && startIndex - 1 <= index) {
+                characters.slice(lineStart, index + 1).forEach((entry) => { entry.style = namedStyleType; });
+              }
+              lineStart = index + 1;
+            });
+          }
         }
-        let start = 1;
-        paragraphs = text.split('\n').slice(0, -1).map((line) => {
-          const paragraph = { text: line, style: styles.filter(([from, to]) => from <= start && start < to).at(-1)?.[2] ?? 'NORMAL_TEXT' };
-          start += line.length + 1;
-          return paragraph;
-        });
-        docs.set(docId, paragraphs);
+        let line: Paragraph = { text: '', style: 'NORMAL_TEXT' };
+        const updated: Paragraph[] = [];
+        for (const character of characters) {
+          if (!line.text) line.style = character.style;
+          if (character.value === '\n') {
+            updated.push(line);
+            line = { text: '', style: 'NORMAL_TEXT' };
+          } else line.text += character.value;
+        }
+        docs.set(docId, updated);
         return json({});
       }
       return json({ title: files.get(docId)!.name, ...docBody(docs.get(docId)!) });
     }
     throw new Error('Unexpected Google endpoint ' + raw);
   };
-  return { api, files, calls, failNextCellWrite: () => { rejectValues = true; } };
+  return { api, files, calls, docs, docBatches, gridColumns, failNextCellWrite: () => { rejectValues = true; } };
 }
 
 it('round-trips Drive folders/files, Sheets (RAW), and Docs through the live Google adapter with exact read-back snapshots', async () => {
@@ -188,11 +232,32 @@ it('round-trips Drive folders/files, Sheets (RAW), and Docs through the live Goo
     await expect(adapter.write('u/sheet:Ledger', beforeFailure, sheet, signal)).rejects.toThrow('GOOGLE_WORKSPACE_503');
     expect(await adapter.read('u/sheet:Ledger')).toEqual(beforeFailure);
     expect(google.calls.some((call) => call.url.endsWith(':clear'))).toBe(false);
+    const ledger = beforeFailure as Extract<WorkspaceState, { type: 'google_sheet' }>;
+    const [daily, ...remaining] = ledger.tabs;
+    const wideRow = [...daily.rows[0], ...Array<string>(23).fill(''), 'AA', 'AB'];
+    const grown = { ...ledger, tabs: [{ ...daily, rows: [wideRow, ...daily.rows.slice(1)] }, ...remaining] };
+    await write('u/sheet:Ledger', grown);
+    expect(google.gridColumns.get(created.externalId!)?.get('Daily Invoices')).toBe(28);
 
     const doc: WorkspaceState = { type: 'google_doc', title: 'Summary', folder: 'u/folder:Siftvane/Invoices',
       sections: [{ heading: 'Daily digest', text: 'Invoices logged: 2\n• Figma · 45.00' }, { heading: 'Flags', text: '' }] };
-    await write('u/doc:Summary', doc);
-    await write('u/doc:Summary', { ...doc, sections: [{ heading: 'Daily digest', text: 'Invoices logged: 3' }, ...doc.sections.slice(1)] });
+    const document = await write('u/doc:Summary', doc);
+    const beforeSection = { text: 'Cover page', style: 'TITLE' };
+    const afterSection = { text: 'Next chapter', style: 'HEADING_1' };
+    google.docs.set(document.externalId!, [beforeSection, ...google.docs.get(document.externalId!)!, afterSection]);
+    const replacement = { ...doc, sections: [{ heading: 'Daily digest', text: 'Invoices logged: 3' }, ...doc.sections.slice(1)] };
+    await write('u/doc:Summary', replacement);
+    const batch = google.docBatches.at(-1)!;
+    expect(batch.writeControl).toEqual({ requiredRevisionId: 'fixture-revision' });
+    const contentStart = 1 + 'Cover page\nDaily digest\n'.length;
+    expect(batch.requests[0]).toEqual({ deleteContentRange: { range: {
+      startIndex: contentStart, endIndex: contentStart + 'Invoices logged: 2\n• Figma · 45.00'.length,
+    } } });
+    expect(google.docs.get(document.externalId!)?.[0]).toEqual(beforeSection);
+    expect(google.docs.get(document.externalId!)?.at(-1)).toEqual(afterSection);
+    await write('u/doc:Summary', { ...doc, sections: [{ heading: 'Daily digest', text: 'Invoices logged: 3\n\nFollow-up' }, ...doc.sections.slice(1)] });
+    expect(google.docBatches.at(-1)!.requests.some((request) => request.deleteContentRange)).toBe(false);
+    expect(google.docs.get(document.externalId!)?.at(-1)).toEqual(afterSection);
 
     // Rollback removes only artifacts Siftvane created, by the id recorded in its own registry.
     await adapter.remove('u/doc:Summary', signal);

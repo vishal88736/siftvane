@@ -1,0 +1,215 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { createSiftvaneApp } from '../apps/server/src/app.js';
+import { GoogleCalendar } from '../apps/server/src/calendar/google.js';
+import { nextMeetingSlot } from '../apps/server/src/calendar/scheduling.js';
+import { meetingIntent } from '../apps/server/src/platform/programExecutor.js';
+import { genericStepScopes, repairProgram } from '../apps/server/src/platform/generic.js';
+import { fakeModel } from './support/fakeModel.js';
+
+it.each([false, true])('uses behavior and calendar availability, then checks for new conflicts at approval (conflict=%s)', async (conflict) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-meeting-'));
+  const model = await fakeModel({
+    name: 'Meeting scheduling', reasoning: 'Find meeting requests and handle them against the calendar.', schedule_mode: 'one_shot',
+    program: [
+      { id: 'mail', op: 'mail.search', keywords: ['availability request'] },
+      { id: 'meetings', op: 'calendar.schedule_meetings', from: 'mail' },
+    ],
+  }, (prompt) => {
+    if (prompt.startsWith('Write the reply')) {
+      expect(prompt).toContain('Mandatory verified meeting facts');
+      return { reply: conflict ? 'Maya, does Monday, December 21, 2026 at 12:00 PM UTC work for 30 minutes?' : 'Let’s meet Tuesday at 3.' };
+    }
+    if (!prompt.startsWith('Interpret this meeting email')) return { reasoning: 'Done', done: true };
+    if (prompt.includes('Yes, that exact time works.')) return { status: 'confirmed' };
+    expect(prompt).toContain('I am generally available on Monday at 12 p.m.');
+    return { status: 'request', weekday: 1, time: '12:00' };
+  });
+  const runtime = await createSiftvaneApp({ databasePath: ':memory:', agent: model.agent, config: {
+    inboxLive: false, tracesDir: path.join(dir, 'traces'), mailAttachmentsDir: path.join(dir, 'attachments'),
+  } });
+  const { app, inbox, platform, missions } = runtime;
+  const source = 'maya@meeting-test.example';
+  const calendar = () => inbox.store.entities<{ id: string }>('sandbox', 'calendar');
+  const hold = (id: string, start: string, end: string) => inbox.store.setEntity('sandbox', 'calendar', id,
+    { id, title: 'Already busy', start, end, kind: 'event', guests: [], flexible: false });
+  const approve = (id: string) => app.inject({ method: 'POST', url: '/api/inbox/approvals/' + id, payload: { approve: true } });
+  const waitForRun = async (id: string, previous?: string | null) => {
+    await expect.poll(() => {
+      const agent = platform.agent(id);
+      return Boolean(agent?.state.last_run_id && agent.state.last_run_id !== previous && !agent.state.running_run_id);
+    }).toBe(true);
+    return platform.agent(id)!;
+  };
+  try {
+    hold('next-monday-busy', '2026-12-14T11:30:00.000Z', '2026-12-14T12:30:00.000Z');
+    expect((await app.inject({ method: 'PUT', url: '/api/inbox/platform/behavior',
+      payload: { markdown: 'I am generally available on Monday at 12 p.m.' } })).statusCode).toBe(200);
+    const incoming = await app.inject({ method: 'POST', url: '/api/inbox/platform/sandbox/messages',
+      payload: { from: source, subject: 'Availability request', text: 'Could we schedule a meeting?' } });
+    expect(incoming.statusCode).toBe(200);
+    const first = incoming.json();
+    const created = await app.inject({ method: 'POST', url: '/api/inbox/platform/agents',
+      payload: { instruction: `Schedule meetings from ${source} using my behavior file and Google Calendar.` } });
+    expect(created.statusCode).toBe(200);
+    const id = created.json().agent_id;
+    const agent = await waitForRun(id);
+    expect(agent.schedule_mode).toBe('continuous');
+    const [offer] = inbox.store.meetingApprovals('sandbox');
+    expect(offer).toMatchObject({ status: 'PENDING', proposed_action: { playbook: 'meeting_offer',
+      meetingOffer: { start: '2026-12-21T12:00:00.000Z', end: '2026-12-21T12:30:00.000Z' },
+      after: { text: expect.stringContaining('December 21, 2026 at 12:00 PM UTC') },
+    } });
+    expect(offer.proposed_action.after?.text).toEqual(expect.stringContaining(conflict ? 'Maya, does' : 'Would Monday'));
+    expect(inbox.store.entities('sandbox', 'send')).toHaveLength(0);
+    expect((await approve(offer.approval_id)).json().approval.status).toBe('APPROVED');
+    expect(inbox.store.entities('sandbox', 'send')).toHaveLength(1);
+    expect(inbox.store.meetingApprovals('sandbox')).toHaveLength(1);
+
+    // A terse acceptance must be found in the tracked thread even without search keywords.
+    inbox.store.sqlite.prepare("INSERT INTO inbox_sandbox_messages VALUES (?, 'workspace', ?)").run('meeting-confirmation', JSON.stringify({
+      id: 'meeting-confirmation', threadId: first.message_id, from: source, subject: 'Re: A time', text: 'Yes, that exact time works.',
+      receivedAt: '2026-12-07T12:15:00.000Z', labels: ['INBOX'], verifiedSender: true,
+    }));
+    platform.updateAgentIfStatus(id, 'active', () => ({ next_run_at: new Date().toISOString() }));
+    await missions.tick();
+    const second = await waitForRun(id, agent.state.last_run_id);
+    const [booking] = inbox.store.meetingApprovals('sandbox');
+    expect(booking).toMatchObject({ status: 'PENDING', proposed_action: { playbook: 'meeting_booking', notifyCalendarGuests: true,
+      after: { start: '2026-12-21T12:00:00.000Z', end: '2026-12-21T12:30:00.000Z', guests: [source], kind: 'meeting' },
+    } });
+    const eventId = booking.proposed_action.target;
+    expect(calendar().some((event) => event.id === eventId)).toBe(false);
+    if (conflict) hold('new-conflict', '2026-12-21T12:15:00.000Z', '2026-12-21T12:45:00.000Z');
+    const decision = (await approve(booking.approval_id)).json();
+    expect(decision.approval.status).toBe(conflict ? 'FAILED' : 'APPROVED');
+    expect(decision.run.error).toBe(conflict ? 'CALENDAR_COLLISION' : null);
+    expect(calendar().some((event) => event.id === eventId)).toBe(!conflict);
+
+    platform.updateAgentIfStatus(id, 'active', () => ({ next_run_at: new Date().toISOString() }));
+    await missions.tick();
+    await waitForRun(id, second.state.last_run_id);
+    expect(inbox.store.meetingApprovals('sandbox')).toHaveLength(2);
+  } finally {
+    await runtime.close();
+    await model.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('reads paginated Google Calendar busy blocks with the calendar time zone and sends invitation updates on managed event writes', async () => {
+  const calls: Array<{ url: URL; init: RequestInit | undefined }> = [];
+  const calendar = new GoogleCalendar(async () => '', 'primary', () => {}, async (input, init) => {
+    const url = new URL(input);
+    calls.push({ url, init });
+    if (init?.method === 'POST') return new Response('{}');
+    if (url.searchParams.has('pageToken')) return Response.json({
+      timeZone: 'America/New_York',
+      items: [{ id: 'declined', attendees: [{ self: true, responseStatus: 'declined' }],
+        start: { dateTime: '2026-03-09T16:00:00Z' }, end: { dateTime: '2026-03-09T17:00:00Z' } }],
+    });
+    return Response.json({ timeZone: 'America/New_York', nextPageToken: 'next', items: [
+      { id: 'all-day', start: { date: '2026-03-02' }, end: { date: '2026-03-03' } },
+      { id: 'free', transparency: 'transparent', start: { date: '2026-03-09' }, end: { date: '2026-03-10' } },
+    ] });
+  });
+  const start = '2026-03-01T00:00:00Z';
+  const end = '2026-03-20T00:00:00Z';
+  const available = await calendar.availability(start, end);
+  expect(available).toEqual({ timeZone: 'America/New_York', busy: [
+    { id: 'all-day', start: '2026-03-02T05:00:00.000Z', end: '2026-03-03T05:00:00.000Z' },
+  ] });
+  const slot = nextMeetingSlot({ weekday: 1, time: '12:00', minutes: 30 }, available, Date.parse(start), Date.parse(end))!;
+  expect(slot.start).toBe('2026-03-09T16:00:00.000Z');
+  const id = '4bad0123';
+  await calendar.write(id, null, { id, title: 'Meeting', start: slot.start, end: slot.end, guests: ['maya@example.com'],
+    kind: 'meeting', flexible: false }, new AbortController().signal, true);
+  expect(calls[0].url.searchParams.get('singleEvents')).toBe('true');
+  expect(calls[0].url.searchParams.get('timeMin')).toBe(start);
+  expect(calls[1].url.searchParams.get('pageToken')).toBe('next');
+  expect(calls[2].url.searchParams.get('sendUpdates')).toBe('all');
+  expect(JSON.parse(String(calls[2].init?.body))).toMatchObject({ attendees: [{ email: 'maya@example.com' }] });
+});
+
+it('validates meeting plans and preserves mail and calendar permission checks', () => {
+  const raw = [{ id: 'mail', op: 'mail.search' }, { id: 'schedule', op: 'calendar.reminders', from: 'mail', date_field: 'date', title: 'Meeting' }];
+  const repaired = repairProgram(raw, 'Schedule meetings from incoming email using my calendar').steps;
+  expect(repaired[1]).toEqual({ id: 'schedule', op: 'calendar.schedule_meetings', from: 'mail' });
+  expect(genericStepScopes(repaired[1])).toEqual(['mail:read', 'mail:send', 'calendar:propose']);
+  expect(repairProgram(raw, 'Set a personal reminder for each meeting mentioned in incoming emails').steps[1].op).toBe('calendar.reminders');
+});
+
+it('requeues recurring agents through two interruptions and reconciles stranded approvals by read-back', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-recovery-'));
+  const runtime = await createSiftvaneApp({ databasePath: ':memory:', config: {
+    inboxLive: false, tracesDir: path.join(dir, 'traces'), mailAttachmentsDir: path.join(dir, 'attachments'),
+  } });
+  const { inbox, platform, missions } = runtime;
+  try {
+    await missions.close();
+    const interactive = missions.interactiveAgent('fixture-user', 'sandbox', 'web');
+    const agent = platform.createAgent({ userId: 'fixture-user', inboxId: 'sandbox', name: 'Recoverable',
+      goal: 'Fixture', sourceCli: 'web', services: [], plan: interactive.workflow_plan, scheduleMode: 'continuous', intervalSeconds: 300, state: { mail_cursor: { mail: 123 } } });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const current = platform.agent(agent.id)!;
+      if (attempt !== 1) platform.updateAgent(agent.id, { next_run_at: new Date().toISOString() });
+      expect(platform.claimDueAgent(agent.id, 'interrupted-' + attempt)).toBeTruthy();
+      platform.recoverAgentRuns(Date.now() + 16_000);
+      expect(platform.agent(agent.id)).toMatchObject({ status: attempt < 3 ? 'active' : 'paused',
+        next_run_at: attempt < 3 ? expect.any(String) : null,
+        state: { consecutive_interruptions: attempt, mail_cursor: current.state.mail_cursor, running_run_id: null } });
+    }
+
+    const mode = 'sandbox';
+    const after = { id: 'calendarfixture', title: 'New event', start: '2031-07-09T09:45:00.000Z',
+      end: '2031-07-09T10:30:00.000Z', kind: 'meeting', flexible: false, guests: [] };
+    const action = { kind: 'calendar' as const, target: after.id, version: 'v1', playbook: 'fixture', sourceId: 'fixture-mail',
+      after, requestedTier: 2 as const, confidence: 1 };
+    const { outcomes } = await inbox.submitActions(mode, [action]);
+    const approval = inbox.store.approval(outcomes[0].approval_id!)!;
+    const { policy, version } = inbox.store.policy(mode);
+    const run = inbox.store.start('approval:' + approval.approval_id, mode, version, policy);
+    inbox.store.claim({ id: 'recovery-claim', runId: run.id, kind: 'calendar', target: after.id, mode, before: null, after,
+      plan: action, tier: 2, ruleId: 'OPERATOR_REVIEW', status: 'APPLIED', providerId: after.id, traceId: null });
+    inbox.store.setEntity(mode, 'calendar', after.id, after);
+    inbox.store.updateApproval({ ...approval, status: 'EXECUTING', execution_run_ids: [run.id], execution_started_at: new Date(Date.now() - 61_000).toISOString() });
+    await inbox.recoverStaleApproval();
+    expect(inbox.store.approval(approval.approval_id)).toMatchObject({ status: 'APPROVED', reconciliation: 'Provider state verified' });
+    expect(inbox.store.action('recovery-claim')).toMatchObject({ status: 'VERIFIED' });
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps meeting and Photos steps for casual instructions', () => {
+  const meeting = repairProgram([{ id: 'mail', op: 'mail.search' }, { id: 'sync', op: 'calendar.schedule_meetings', from: 'mail' }],
+    'When someone emails asking to sync up, check my calendar and propose a free time');
+  expect(meeting.issues).toEqual([]);
+  expect(meeting.steps.map(({ op }) => op)).toEqual(['mail.search', 'calendar.schedule_meetings']);
+  const expenses = repairProgram([{ id: 'photos', op: 'photos.extract' },
+    { id: 'entries', op: 'sheets.append', from: 'photos', title: 'Expenses', columns: ['Date', 'Total'] }],
+    'Read the receipts I snapped and track them in an Expenses sheet');
+  expect(expenses.issues).toEqual([]);
+  expect(expenses.steps.map(({ op }) => op)).toEqual(['photos.extract', 'sheets.append']);
+});
+
+it('checks every window in chronological order and accounts for DST overlap', () => {
+  const intent = meetingIntent.parse({ status: 'request', minutes: 45, windows: [
+    { weekday: 4, start: '14:00', end: '17:00' }, { weekday: 2, start: '14:00', end: '17:00' },
+  ] });
+  const availability = { timeZone: 'Asia/Kolkata', busy: [{ id: 'tue', start: '2026-12-08T08:30:00Z', end: '2026-12-08T09:30:00Z' }] };
+  const after = Date.parse('2026-12-07T00:00:00Z');
+  const through = Date.parse('2026-12-12T00:00:00Z');
+  const preference = { windows: intent.windows!, minutes: intent.minutes! };
+  expect(nextMeetingSlot(preference, availability, after, through)?.start).toBe('2026-12-08T09:30:00.000Z');
+  availability.busy[0].end = '2026-12-08T11:30:00Z';
+  expect(nextMeetingSlot(preference, availability, after, through)?.start).toBe('2026-12-10T08:30:00.000Z');
+  expect(nextMeetingSlot({ ...preference, specificDate: '2026-12-08' }, availability, after, through)).toBeNull();
+
+  const dst = { timeZone: 'America/New_York', busy: [{ id: 'first', start: '2026-11-01T05:30:00Z', end: '2026-11-01T06:00:00Z' }] };
+  expect(nextMeetingSlot({ weekday: 0, time: '01:30', minutes: 30 }, dst,
+    Date.parse('2026-11-01T04:00:00Z'), Date.parse('2026-11-01T08:00:00Z'))?.start).toBe('2026-11-01T06:30:00.000Z');
+});

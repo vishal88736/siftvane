@@ -258,3 +258,61 @@ it('requires sandbox inbox-management scope and applies recipient rules to exist
       expect((await call('send_message', message)).outcomes[0].decision).toBe('AUTONOMOUS');
     } finally { await Promise.all([admin.close(), reader.close()]); }
   }));
+
+it('controls persistent agents and reads ordered traces with inbox and operation scope enforcement', () => runtimeTest(async (runtime, base) => {
+  const { sandboxMcpOwner: owner } = await import('../apps/server/src/auth/google.js');
+  const { planFromProgram } = await import('../apps/server/src/platform/planner.js');
+  const { genericStepSchema } = await import('../apps/server/src/platform/generic.js');
+  const program = [genericStepSchema.parse({ id: 'mail', op: 'mail.search', keywords: ['unpublished fixture'] })];
+  const plan = planFromProgram({ program, name: 'Lifecycle', scheduleMode: 'continuous' }, 'Watch my inbox', 'llm-planner').plan;
+  const agent = runtime.platform.createAgent({ userId: owner, inboxId: 'sandbox', sourceCli: 'web', name: 'Lifecycle',
+    goal: 'Watch my inbox', services: ['gmail'], scheduleMode: 'continuous', intervalSeconds: 300, plan, state: {} });
+  runtime.platform.updateAgentIfStatus(agent.id, 'active', () => ({ next_run_at: '2039-01-01T00:00:00.000Z' }));
+  const manager = await connect(base, (await mint(runtime, ['agent:manage', 'mail:read'])).token);
+  const readOnly = await connect(base, (await mint(runtime, ['mail:read'])).token);
+  const manageOnly = await connect(base, (await mint(runtime, ['agent:manage'])).token);
+  const args = { agent_id: agent.id };
+  const call = async (name: string, arguments_: Record<string, unknown> = args, client = manager) =>
+    payload(await client.callTool({ name, arguments: arguments_ }));
+  try {
+    const advertised = (await manager.listTools()).tools.map((tool) => tool.name);
+    expect(advertised).toEqual(expect.arrayContaining(['pause_agent', 'resume_agent', 'cancel_agent', 'update_agent_schedule', 'get_run_trace']));
+    expect(await call('pause_agent', args, readOnly)).toEqual({ error: 'MCP_SCOPE_REQUIRED' });
+    const paused = await call('pause_agent');
+    expect(paused).toMatchObject({ status: 'paused', next_run_at: null, run_id: expect.any(String) });
+    const schedule = { ...args, schedule_mode: 'weekly', interval_seconds: 86_400, autonomy_mode: 'autonomous_verified' };
+    expect(await call('update_agent_schedule', schedule, manageOnly)).toEqual({ error: 'MCP_SCOPE_REQUIRED' });
+    expect(await call('resume_agent', args, manageOnly)).toEqual({ error: 'MCP_SCOPE_REQUIRED' });
+    const updated = await call('update_agent_schedule', schedule);
+    expect(updated).toMatchObject({ status: 'paused', schedule_mode: 'weekly', interval_seconds: 86_400, autonomy_mode: 'autonomous_verified' });
+    const resumed = await call('resume_agent');
+    expect(resumed).toMatchObject({ status: 'active', schedule_mode: 'weekly', next_run_at: expect.any(String) });
+    await runtime.missions.tick();
+    const cancelled = await call('cancel_agent');
+    expect(cancelled).toMatchObject({ status: 'archived', next_run_at: null });
+
+    for (const [entry, tool] of [[paused, 'pause_agent'], [updated, 'update_agent_schedule'], [resumed, 'resume_agent'], [cancelled, 'cancel_agent']] as const) {
+      const trace = await call('get_run_trace', { run_id: entry.run_id });
+      expect(trace.run.mcp_caller.tool).toBe(tool);
+      expect(trace.steps.map((step: { stage: string }) => step.stage)).toEqual(['TRIGGER', 'POLICY', 'ACT', 'CHECK', 'REPORT']);
+      expect(trace.steps[1].detail.rule_id).toBe('MCP_SCOPED_CONTROL');
+      expect(verifyTrace(trace)).toBe(true);
+    }
+    expect(await call('get_run_trace', { run_id: paused.run_id }, readOnly)).toEqual({ error: 'MCP_SCOPE_REQUIRED' });
+    expect(await call('resume_agent')).toEqual({ error: 'AGENT_NOT_AVAILABLE' });
+  } finally { await Promise.all([manager.close(), readOnly.close(), manageOnly.close()]); }
+}), 30_000);
+
+it('accepts wide A1 ranges through the MCP Sheets tool and verifies the written cells', () => runtimeTest(async (runtime, base) => {
+  const client = await connect(base, (await mint(runtime, ['workspace:write'])).token);
+  const call = async (name: string, arguments_: Record<string, unknown>) => payload(await client.callTool({ name, arguments: arguments_ }));
+  try {
+    const created = await call('sheets_create_tracker', { title: 'Wide tracker', sheets: [{ name: 'Records', headers: ['Record'] }] });
+    expect(created.verified).toBe(true);
+    const values = [[1, 2], [3, 4], [5, 6], [7, 8]];
+    expect(await call('sheets_update_cells', { title: 'Wide tracker', sheet_name: 'Records', range: 'AA2:AB5', values })).toMatchObject({ verified: true });
+    const artifact = runtime.platform.registry.byId(created.spreadsheet.artifact_id)!;
+    const state = runtime.inbox.store.entity('sandbox', 'workspace', artifact.logical_key) as { tabs: Array<{ rows: unknown[][] }> };
+    expect(state.tabs[0].rows.map((row) => row.slice(26))).toEqual(values);
+  } finally { await client.close(); }
+}));
