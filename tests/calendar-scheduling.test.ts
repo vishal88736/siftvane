@@ -213,3 +213,78 @@ it('checks every window in chronological order and accounts for DST overlap', ()
   expect(nextMeetingSlot({ weekday: 0, time: '01:30', minutes: 30 }, dst,
     Date.parse('2026-11-01T04:00:00Z'), Date.parse('2026-11-01T08:00:00Z'))?.start).toBe('2026-11-01T06:30:00.000Z');
 });
+
+it('reserves three different Monday slots and passes only ordinary mail to a follow-on reply step', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-mixed-meetings-'));
+  const model = await fakeModel({
+    name: 'Meet and reply', reasoning: 'Arrange requests and respond normally to the other emails.', schedule_mode: 'continuous',
+    program: [
+      { id: 'mail', op: 'mail.search', subject_contains: 'Mixed fixture' },
+      { id: 'meet', op: 'calendar.schedule_meetings', from: 'mail' },
+      { id: 'reply', op: 'mail.draft_replies', from: 'meet', subject: 'Re: {{subject}}', body: 'Thanks for letting me know.' },
+    ],
+  }, (prompt) => {
+    if (prompt.startsWith('Interpret this meeting email')) return prompt.includes('An ordinary update with no request')
+      ? { status: 'ignore' } : { status: 'request', windows: [{ weekday: 1, start: '12:00' }] };
+    if (prompt.startsWith('Write the reply')) return { reply: 'Thanks for letting me know.', needs_calendar: false };
+    return { done: true, reasoning: 'Done.' };
+  });
+  const runtime = await createSiftvaneApp({ databasePath: ':memory:', agent: model.agent, config: {
+    inboxLive: false, tracesDir: path.join(dir, 'traces'), mailAttachmentsDir: path.join(dir, 'attachments'),
+  } });
+  try {
+    const { app, inbox, platform } = runtime;
+    for (const [index, body] of ['Can we meet?', 'Could we book a time to meet?', 'Could you share a meeting slot?', 'An ordinary update with no request'].entries()) {
+      const seeded = await app.inject({ method: 'POST', url: '/api/inbox/platform/sandbox/messages',
+        payload: { from: 'fixture-' + index + '@example.test', subject: 'Mixed fixture ' + index, text: body } });
+      expect(seeded.statusCode).toBe(200);
+    }
+    const created = await app.inject({ method: 'POST', url: '/api/inbox/platform/agents', payload: {
+      instruction: 'Arrange meetings and draft ordinary replies for mail whose subject contains "Mixed fixture".',
+    } });
+    expect(created.statusCode).toBe(200);
+    const agentId = created.json().agent_id;
+    await expect.poll(() => Boolean(platform.agent(agentId)?.state.last_run_id && !platform.agent(agentId)?.state.running_run_id)).toBe(true);
+    const approvals = inbox.store.approvals('sandbox', undefined, { pending: true });
+    const offers = approvals.filter((row) => row.proposed_action.playbook === 'meeting_offer');
+    expect(offers).toHaveLength(3);
+    const starts = offers.map((row) => row.proposed_action.meetingOffer!.start);
+    expect(new Set(starts).size).toBe(3);
+    expect(starts.every((start) => new Date(start).getUTCDay() === 1 && start.includes('T12:00:00'))).toBe(true);
+    const ordinary = approvals.filter((row) => row.proposed_action.playbook === 'agent_reply');
+    expect(ordinary).toHaveLength(1);
+    expect(ordinary[0].proposed_action.effectiveContact).toBe('fixture-3@example.test');
+  } finally {
+    await runtime.close();
+    await model.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['conference', 'collision'] as const)('does not invite anyone when the staged meeting fails at %s', async (failure) => {
+  const event = { id: 'a98d761be021', title: 'Staged meeting', start: '2026-12-14T12:00:00.000Z', end: '2026-12-14T12:30:00.000Z',
+    guests: ['guest@example.test'], kind: 'meeting', flexible: false };
+  const methods: string[] = [];
+  let staged: Record<string, unknown> | undefined;
+  const calendar = new GoogleCalendar(async () => '', 'primary', () => {}, async (input, init) => {
+    const url = new URL(input);
+    const method = init?.method ?? 'GET';
+    methods.push(method + ' ' + (url.pathname.endsWith('/events') ? 'list' : 'event'));
+    if (method === 'POST') {
+      staged = { ...JSON.parse(String(init?.body)), etag: 'staged-etag', ...(failure === 'conference' ?
+        { conferenceData: { createRequest: { status: { statusCode: 'failure' } } } } : { hangoutLink: 'https://meet.google.com/xyz-abcd-efg' }) };
+      return Response.json(staged);
+    }
+    if (method === 'DELETE') {
+      expect(new Headers(init?.headers).get('If-Match')).toBe('staged-etag');
+      expect(url.searchParams.get('sendUpdates')).toBe('none');
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname.endsWith('/events')) return Response.json({ timeZone: 'UTC', items: [{ id: 'other', start: { dateTime: event.start }, end: { dateTime: event.end } }] });
+    return Response.json(staged);
+  });
+  await expect(calendar.inviteWithMeet(event, new AbortController().signal))
+    .rejects.toThrow(failure === 'conference' ? 'GOOGLE_MEET_CREATION_FAILED' : 'CALENDAR_COLLISION');
+  expect(methods).toEqual(failure === 'conference' ? ['POST list', 'GET event', 'DELETE event'] :
+    ['POST list', 'GET list', 'GET event', 'DELETE event']);
+});

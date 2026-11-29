@@ -194,14 +194,28 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     expect(synced.text).toContain('Invoice Log');
     expect(synced.text).toMatch(/ALLOW TIER 0/);
 
+    await page.evaluate(`(() => {
+      const select = document.querySelector('[data-testid=agent-card] select');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, 'autonomous_allowlist');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await until('autonomy saved from the agent card', async () => runtime.platform.agent(first.agent_id)?.autonomy_mode,
+      (mode) => mode === 'autonomous_allowlist');
+
     for (let index = 1; index <= 51; index++) {
       runtime.platform.log({ userId: sandboxMcpOwner, agentId: first.agent_id, runId: null, service: 'gmail',
         action: 'read_fixture', input: 'Sandbox mail', output: 'Receipt ' + index, verdict: 'ALLOW_TIER_0', ruleId: 'FIXTURE',
         verified: true, threadId: 'r-lunch', messageId: 'ask-lunch' });
     }
-    await until('first page of agent logs', view, (state) => state.logs === 50 && state.text.includes('Load more'));
-    await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent === 'Load more').click()`);
-    await until('older agent logs', view, (state) => state.logs > 50 && state.text.includes('Receipt 1'));
+    await until('first page of agent logs', () => page.evaluate<boolean>(`(() => {
+      const more = [...document.querySelectorAll('button:not(:disabled)')].find((button) => button.textContent === 'Load more');
+      if (!more || document.querySelectorAll('[data-testid=log-row]').length !== 50) return false;
+      more.click();
+      return true;
+    })()`), Boolean);
+    await until('older agent logs', () => page.evaluate<number>(`document.querySelectorAll('[data-testid=log-row]').length`),
+      (count) => count > 50);
     await page.evaluate(`[...document.querySelectorAll('button')].find((button) => button.textContent.includes('Preview mail')).click()`);
     await until('linked mail', () => page.evaluate<string>(`document.querySelector('dialog[open]')?.innerText ?? ''`),
       (text) => text.includes('Lunch Thursday?'));

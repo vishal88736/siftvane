@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Client } from '../apps/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StreamableHTTPClientTransport } from '../apps/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createSiftvaneApp } from '../apps/server/src/app.js';
 import { sandboxMcpOwner as user } from '../apps/server/src/auth/google.js';
 import type { AgentConfig } from '../apps/server/src/inbox/agentConfig.js';
 import { planFromProgram } from '../apps/server/src/platform/planner.js';
 import { genericStepSchema } from '../apps/server/src/platform/generic.js';
+import { callModel } from '../apps/server/src/platform/llmPlanner.js';
 import { extractPhotoDetails } from '../apps/server/src/workspace/photos.js';
 import { fakeModel } from './support/fakeModel.js';
 import type { WorkspaceAdapter } from '../apps/server/src/workspace/types.js';
@@ -18,6 +19,19 @@ import type { WorkspaceAdapter } from '../apps/server/src/workspace/types.js';
 type Runtime = Awaited<ReturnType<typeof createSiftvaneApp>>;
 const payload = (result: { content: unknown }) => JSON.parse((result.content as { text: string }[])[0].text);
 const hasTesseract = (() => { try { execFileSync('tesseract', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+it('honors the Ollama timeout without extending the cloud provider cap', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  const fetcher = (async () => Response.json({ response: '{"matches":[]}',
+    choices: [{ message: { content: '{"matches":[]}' } }] })) as typeof fetch;
+  const model = { mode: 'llm', model: 'fixture', timeoutMs: 180_000,
+    rates: { input: null, output: null } } as const;
+  try {
+    await expect(callModel({ ...model, provider: 'ollama', endpoint: 'http://127.0.0.1:11434' }, 'Classify.', fetcher)).resolves.toEqual({ matches: [] });
+    await expect(callModel({ ...model, provider: 'openai', key: 'fixture' }, 'Classify.', fetcher)).resolves.toEqual({ matches: [] });
+    expect(timeout.mock.calls).toEqual([[180_000], [90_000]]);
+  } finally { timeout.mockRestore(); }
+});
 
 async function runtimeTest(work: (runtime: Runtime, base: string) => Promise<void>, agent?: AgentConfig) {
   const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-workspace-gaps-'));

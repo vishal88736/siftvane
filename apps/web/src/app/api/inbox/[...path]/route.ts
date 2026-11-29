@@ -6,10 +6,11 @@ const allowed = [
   /^mcp-tokens(?:\/[a-f\d]{24}\/revoke)?$/,
   /^(?:threads|capabilities|agent-inboxes(?:\/demo|\/[a-z0-9-]+\/token)?)$/,
   /^briefing(?:\/[a-f\d-]{36})?$/, /^runs(?:\/[a-f\d-]{36}\/(?:trace|rollback))?$/,
-  /^approvals(?:\/approval_[a-f\d]{24}_v\d+)?$/,
+  /^approvals(?:\/approval_[a-f\d]{24}_v\d+)?$/, /^sandbox-mail\/[a-zA-Z0-9_-]{1,250}$/,
   /^connection$/, /^policy$/, /^events$/, /^kill-switch$/,
   /^platform\/(?:me|agents|switches|logs|artifacts|business-profile|behavior|behavior\/rebuild|ai-provider|ai-provider\/test)$/,
-  /^platform\/agents\/[a-f\d-]{36}\/(?:switch|pause|resume|cancel)$/, /^platform\/artifacts\/[a-f\d-]{36}$/,
+  /^platform\/agents\/[a-f\d-]{36}\/(?:switch|pause|resume|cancel|autonomy)$/, /^platform\/artifacts\/[a-f\d-]{36}$/,
+  /^platform\/approvals\/approval_[a-f\d]{24}_v\d+\/regenerate$/,
   /^platform\/recipes(?:\/[a-f\d-]{36}(?:\/(?:backtest|enable|disable|run|archive))?)?$/,
   /^platform\/recipes\/[a-f\d-]{36}\/items\/[\w.:@-]{1,160}\/(?:approve|decline|escalate)$/, /^platform\/sandbox\/messages$/,
 ];

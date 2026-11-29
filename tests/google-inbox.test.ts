@@ -64,7 +64,7 @@ async function createFixture() {
   const refreshProblems: ('network' | 503)[] = [];
   const cursorQueries: string[] = [];
   let scanFailure = false;
-  const insertedEvents = new Map<string, { id: string; start: { dateTime: string }; end: { dateTime: string } }>();
+  const insertedEvents = new Map<string, { id: string; start: { dateTime: string }; end: { dateTime: string }; hangoutLink?: string; attendees?: { email: string }[] }>();
   let apiCalls = 0;
   let sendCount = 0;
   let revokeCount = 0;
@@ -200,13 +200,33 @@ async function createFixture() {
       if (init.method === 'POST') {
         const posted = JSON.parse(body);
         expect(posted.id).toMatch(/^[a-v0-9]{5,1024}$/);
+        if (posted.conferenceData?.createRequest) {
+          expect(url.searchParams.get('conferenceDataVersion')).toBe('1');
+          expect(url.searchParams.get('sendUpdates')).toBe('none');
+          expect(posted.attendees).toBeUndefined();
+          expect(posted.conferenceData.createRequest.conferenceSolutionKey.type).toBe('hangoutsMeet');
+          const staged = { ...posted, etag: 'staged-etag' };
+          insertedEvents.set(posted.id, { ...staged, hangoutLink: 'https://meet.google.com/abc-defg-hij' });
+          return googleResult(staged);
+        }
         insertedEvents.set(posted.id, posted);
         return googleResult(posted);
       }
       return googleResult({ items: [current], timeZone: 'Asia/Kolkata' });
     }
     const inserted = insertedEvents.get(endpoint.split('/').at(-1)!);
-    if (inserted) return googleResult(inserted);
+    if (inserted) {
+      if (init.method === 'PATCH') {
+        expect(inserted.hangoutLink).toBe('https://meet.google.com/abc-defg-hij');
+        expect(headers.get('If-Match')).toBe('staged-etag');
+        expect(url.searchParams.get('conferenceDataVersion')).toBe('1');
+        expect(url.searchParams.get('sendUpdates')).toBe('all');
+        const next = { ...inserted, ...JSON.parse(body), etag: 'invited-etag' };
+        insertedEvents.set(inserted.id, next);
+        return googleResult(next);
+      }
+      return googleResult(inserted);
+    }
     if (endpoint.endsWith('/events/managed-event')) {
       if (init.method === 'PATCH') {
         writeHeaders = headers;
@@ -826,4 +846,123 @@ it('filters approvals by mode before pagination and returns older logs and runs 
   expect((await test.api('/api/inbox/sandbox-mail/r-lunch?message_id=ask-lunch')).statusCode).toBe(404);
   const preview = await test.api('/api/inbox/sandbox-mail/r-lunch?message_id=ask-lunch', undefined, false);
   expect(preview.json().messages).toEqual([expect.objectContaining({ id: 'ask-lunch', subject: 'Lunch Thursday?' })]);
+}));
+
+it('queues an edited Gmail approval behind an active run and sends it once after the lease releases', () => fixture(async (test) => {
+  await test.login();
+  await test.connect('readwrite');
+  const mode = `live:${await test.getInbox()}` as const;
+  const { inbox } = test.runtime;
+  const proposed = await inbox.submitActions(mode, [{
+    kind: 'draft', playbook: 'agent_reply', target: 'queued-reply', version: 'first', sourceId: 'source-message',
+    threadId: 'thread-one', effectiveContact: 'sam@team.example', confidence: 1, requestedTier: 2,
+    after: { subject: 'Re: Quarterly notes', text: 'Original draft.' },
+  }]);
+  const approvalId = proposed.outcomes[0].approval_id!;
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const background = inbox.mission('background-fixture', mode, async () => hold);
+  const approvalUrl = '/api/inbox/approvals/' + approvalId;
+  try {
+    const decision = { approve: true, edit: { subject: 'Re: Quarterly notes', text: 'Reviewed fixture reply.' } };
+    const deferred = await test.api(approvalUrl, decision);
+    expect(deferred.statusCode).toBe(202);
+    expect(deferred.json()).toMatchObject({ queued: true, approval: { status: 'PENDING' } });
+    expect((await test.api(approvalUrl, decision)).statusCode).toBe(202);
+    expect((await test.api('/api/inbox/approvals?status=pending')).json().approvals)
+      .toContainEqual(expect.objectContaining({ approval_id: approvalId, queued: true }));
+    expect(test.sendCount()).toBe(0);
+  } finally {
+    release();
+    await background.done;
+  }
+  await expect.poll(() => inbox.store.approval(approvalId)?.status, { timeout: 5_000 }).toBe('APPROVED');
+  expect(inbox.store.isApprovalQueued(approvalId)).toBe(false);
+  expect(test.sendCount()).toBe(1);
+  const sent = test.sent()!;
+  expect(sent.threadId).toBe('thread-one');
+  const mime = Buffer.from(sent.raw, 'base64url').toString();
+  const body = /Content-Transfer-Encoding: base64\r\n\r\n([\s\S]*?)\r\n--siftvane-/.exec(mime)?.[1] ?? '';
+  expect(Buffer.from(body, 'base64').toString()).toContain('Reviewed fixture reply.');
+  expect((await test.api(approvalUrl, { approve: true })).statusCode).toBe(409);
+  expect(test.sendCount()).toBe(1);
+}));
+
+it('requires complete behavior-based replies and regenerates an existing pending draft without sending it', () => fixture(async (test) => {
+  await test.login();
+  await test.connect('readwrite');
+  const inboxId = await test.getInbox();
+  const { inbox, platform } = test.runtime;
+  platform.setBehaviorProfile(inboxId, 'For meetings, I usually have time on Thursdays after 3 PM. Keep replies brief. Sign as Alex.');
+  test.mailBody('Could we schedule a meeting?');
+  const shell = 'Hi,\n\nBest regards,\n[Your Name]';
+  const good = 'Hi Sam,\n\nThursday afternoons after 3 PM usually work for me. What time suits you?\n\nAlex';
+  const plan = { name: 'Behavior reply', reasoning: 'Answer the meeting email in the owner’s style.',
+    program: [{ id: 'mail', op: 'mail.search' }, { id: 'draft', op: 'mail.draft_replies', from: 'mail', subject: 'Re: {{subject}}', body: 'Thanks for your email.' }] };
+  let useValidBody = false;
+  const model = await fakeModel([plan, plan], (prompt) => {
+    if (!prompt.startsWith('Write the reply')) return { done: true, reasoning: 'Done.' };
+    expect(prompt).toContain('Thursdays after 3 PM');
+    expect(prompt).toContain('Could we schedule a meeting?');
+    return { reply: useValidBody ? good + '\n\nBest regards,\n[Your Name]' : shell };
+  });
+  try {
+    inbox.useAgent(model.agent);
+    const run = async () => {
+      const api = await test.api('/api/inbox/platform/agents', { instruction: 'Draft a reply to the meeting request, in my style, just once.' });
+      expect(api.statusCode).toBe(200);
+      const id = api.json().agent_id;
+      await expect.poll(() => ['completed', 'input_required'].includes(platform.agent(id)?.status ?? '')).toBe(true);
+      return platform.agent(id)!;
+    };
+    const failed = await run();
+    expect(failed.state.pending_approvals).toEqual([]);
+    expect(platform.logs(failed.user_id, { agentId: failed.id })).toContainEqual(expect.objectContaining({
+      policy_rule_id: 'REPLY_GENERATION_FAILED', verified: false,
+    }));
+    expect(model.prompts.filter((p) => p.startsWith('Write the reply'))).toHaveLength(2);
+
+    useValidBody = true;
+    const { state } = await run();
+    const [id] = state.pending_approvals;
+    const original = inbox.store.approval(id)!;
+    const bad = { ...original.proposed_action.after, text: shell };
+    inbox.store.updateApproval({ ...original, editable_payload: bad, proposed_action: { ...original.proposed_action, after: bad } });
+    const rejected = await test.api('/api/inbox/approvals/' + id, { approve: true });
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().error).toBe('REPLY_CONTENT_REQUIRED');
+
+    const url = '/api/inbox/platform/approvals/' + id + '/regenerate';
+    expect((await test.api(url, {}, false)).statusCode).toBe(404);
+    const regenerated = await test.api(url, {});
+    expect(regenerated.json().run).toMatchObject({ status: 'COMPLETED', outbound: 0, calendar: 0 });
+    expect(inbox.store.approval(id)).toMatchObject({ status: 'PENDING', editable_payload: { text: good } });
+    expect(inbox.store.approval(id)?.proposed_action.version).not.toBe(original.proposed_action.version);
+    expect(test.sendCount()).toBe(0);
+  } finally { await model.close(); }
+}));
+
+it('verifies a Google Meet conference before inviting the guest and records the Meet link on the approved booking', () => fixture(async (test) => {
+  await test.login();
+  await test.connect('readwrite');
+  const mode = 'live:' + await test.getInbox() as const;
+  const start = new Date(Date.now() + 15 * 86_400_000).toISOString();
+  const end = new Date(Date.parse(start) + 30 * 60_000).toISOString();
+  const id = 'a98d761be020';
+  const guests = ['sam@team.example'];
+  const prepared = await test.runtime.inbox.submitActions(mode, [{
+    kind: 'calendar', playbook: 'meeting_booking', target: id, requestedTier: 2, confidence: 1, version: 'first',
+    sourceId: 'source-message', threadId: 'thread-one', effectiveContact: guests[0], externalGuests: true, notifyCalendarGuests: true,
+    after: { id, title: 'Meeting fixture', start, end, kind: 'meeting', flexible: false, guests },
+  }]);
+  const approvalId = prepared.outcomes[0].approval_id!;
+  expect(test.insertedEvents.has(id)).toBe(false);
+  const result = (await test.api('/api/inbox/approvals/' + approvalId, { approve: true })).json();
+  expect(result.run).toMatchObject({ status: 'COMPLETED', calendar: 1 });
+  expect(result.approval).toMatchObject({ status: 'APPROVED', meet_url: 'https://meet.google.com/abc-defg-hij' });
+  expect(test.insertedEvents.get(id)).toMatchObject({ attendees: [{ email: guests[0] }] });
+  expect(test.runtime.inbox.store.actions(result.run.id)).toContainEqual(expect.objectContaining({
+    status: 'VERIFIED', after: expect.objectContaining({ meet_url: 'https://meet.google.com/abc-defg-hij' }),
+  }));
+  expect(test.sendCount()).toBe(0);
 }));

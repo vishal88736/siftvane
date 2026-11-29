@@ -39,9 +39,9 @@ type Run = {
 };
 type Approval = {
   approval_id: string; priority: string; expires_at: string; status: string; triggered_rule_id: string; reason: string;
-  proposed_action: { kind: string; playbook: string; target: string; effectiveContact?: string; after: Snapshot | null };
+  proposed_action: { kind: string; playbook: string; target: string; version?: string; effectiveContact?: string; after: Snapshot | null };
   editable_payload: Snapshot | null;
-  thread_id: string | null; message_id: string | null; reconciliation?: string;
+  thread_id: string | null; message_id: string | null; reconciliation?: string; queued?: boolean; needs_reply_content?: boolean; meet_url?: string;
   batch_actions?: Array<{ effectiveContact?: string; after: Snapshot | null }>;
 };
 type Change = {
@@ -88,6 +88,11 @@ const showError = (error: unknown) => {
   if (!(error instanceof Error)) return 'Request failed';
   if (error.message === 'CALENDAR_COLLISION') return 'The time overlaps another calendar event. Choose a new time before sending an offer or invitation.';
   if (error.message === 'MEETING_TIME_HAS_PASSED') return 'The proposed meeting time has passed.';
+  if (error.message === 'REPLY_CONTENT_REQUIRED') return 'Add a complete message and remove any placeholders, or regenerate the reply.';
+  if (error.message === 'REPLY_GENERATION_FAILED') return 'The model did not write a complete reply. The draft is still pending.';
+  if (error.message === 'REPLY_NEEDS_CALENDAR') return 'This email needs a calendar-enabled scheduling agent. A regular reply cannot check free slots or make an invitation.';
+  if (error.message === 'GOOGLE_MEET_LINK_UNAVAILABLE' || error.message === 'GOOGLE_MEET_CREATION_FAILED')
+    return 'Google Calendar did not provide a Meet link. Review the event in Calendar before retrying.';
   return label(error.message);
 };
 
@@ -115,9 +120,10 @@ const approvalReasons: Record<string, string> = {
   AGENT_LOOP_PREVENTED: 'An agent kept replying in this thread, so it was stopped to prevent a loop.',
 };
 
-function ApprovalEditor({ item, busy, mode, onResolve }: {
+function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
   item: Approval; busy: boolean; mode: 'live' | 'sandbox'; onResolve: (id: string, approve: boolean, edit?: Snapshot, calendarEdit?: Snapshot,
     batchEdits?: Array<{ subject: string; text: string }>, delivery?: 'draft' | 'send') => void;
+  onRegenerate: (id: string) => void;
 }) {
   const [subject, setSubject] = useState(raw(item.editable_payload?.subject));
   const [text, setText] = useState(raw(item.editable_payload?.text));
@@ -127,6 +133,7 @@ function ApprovalEditor({ item, busy, mode, onResolve }: {
     subject: raw(message.after?.subject), text: raw(message.after?.text),
   })));
   const agentReply = item.proposed_action.playbook === 'agent_reply';
+  const incomplete = item.needs_reply_content && text === item.editable_payload?.text;
   const meetingOffer = item.proposed_action.playbook === 'meeting_offer';
   const meetingBooking = item.proposed_action.playbook === 'meeting_booking';
   const canEditReply = !meetingOffer && (item.proposed_action.kind === 'send' || item.proposed_action.kind === 'draft');
@@ -145,7 +152,7 @@ function ApprovalEditor({ item, busy, mode, onResolve }: {
     : kind === 'draft' && contact ? 'Reply to ' + contact : kind === 'send' && contact ? 'Email to ' + contact
     : kind === 'calendar' ? 'Calendar change' : playbookName(item.proposed_action.playbook);
   const why = meetingOffer ? approvalReasons.MEETING_OFFER_APPROVAL :
-    meetingBooking ? 'The sender confirmed the proposed time. Approve to add it to your calendar and invite them.' :
+    meetingBooking ? 'The sender confirmed the proposed time. Approve to book it and send a Calendar invitation with a Google Meet link.' :
     approvalReasons[item.triggered_rule_id] ?? item.reason;
   const hours = Math.floor(seconds / 3600);
   const left = !clock ? '' : expired ? 'Expired' : hours >= 1 ? `Expires in ${hours} h` : `Expires in ${Math.max(1, Math.floor(seconds / 60))} min`;
@@ -153,24 +160,28 @@ function ApprovalEditor({ item, busy, mode, onResolve }: {
     <header className="approval-head">
       <span className="block-icon" aria-hidden="true">{kind === 'calendar' ? <CalendarDays size={18} /> : kind === 'review' ? <FileCheck2 size={18} /> : <Inbox size={18} />}</span>
       <div className="block-title"><h3>{title}</h3><p title={item.triggered_rule_id}>{why}</p></div>
-      {left && <span className="status-chip" data-tone={expired ? 'neutral' : 'amber'}>{left}</span>}
+      {(item.queued || left) && <span className="status-chip" data-tone={expired ? 'neutral' : 'amber'}>
+        {item.queued ? 'Queued for execution' : left}
+      </span>}
     </header>
     <div className="approval-body">
+    {item.queued && <p role="status">This approval will run when the current agent releases the write lock.</p>}
+    {incomplete && <p role="status">This draft needs a complete message. Edit it or regenerate it from the original email and your behavior profile.</p>}
     {canEditCalendar && <div className="inbox-two">
-      <label>Start (UTC)<input type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} /></label>
-      <label>End (UTC)<input type="datetime-local" value={end} onChange={(event) => setEnd(event.target.value)} /></label>
+      <label>Start (UTC)<input type="datetime-local" value={start} disabled={item.queued} onChange={(event) => setStart(event.target.value)} /></label>
+      <label>End (UTC)<input type="datetime-local" value={end} disabled={item.queued} onChange={(event) => setEnd(event.target.value)} /></label>
     </div>}
     {batchEdits?.length ? <ol className="inbox-stack">
       {batchEdits.map((message, index) => <li key={index}>
         <strong>{item.batch_actions?.[index].effectiveContact}</strong>
-        <label>Subject {index + 1}<input value={message.subject} maxLength={180} onChange={(event) =>
+        <label>Subject {index + 1}<input value={message.subject} maxLength={180} disabled={item.queued} onChange={(event) =>
           setBatchEdits(batchEdits.map((entry, row) => row === index ? { ...entry, subject: event.target.value } : entry))} /></label>
-        <label>Reply {index + 1}<textarea value={message.text} maxLength={2000} rows={3} onChange={(event) =>
+        <label>Reply {index + 1}<textarea value={message.text} maxLength={2000} rows={3} disabled={item.queued} onChange={(event) =>
           setBatchEdits(batchEdits.map((entry, row) => row === index ? { ...entry, text: event.target.value } : entry))} /></label>
       </li>)}
     </ol> : canEditReply ? <>
-      <label>Subject<input value={subject} readOnly={agentReply} onChange={(event) => setSubject(event.target.value)} /></label>
-      <label>Message<textarea value={text} onChange={(event) => setText(event.target.value)} rows={6} /></label>
+      <label>Subject<input value={subject} readOnly={agentReply || item.queued} onChange={(event) => setSubject(event.target.value)} /></label>
+      <label>Message<textarea value={text} readOnly={item.queued} onChange={(event) => setText(event.target.value)} rows={6} /></label>
     </> : meetingOffer ? <>
       <label>Subject<input readOnly value={subject} /></label>
       <label>Message<textarea readOnly value={text} rows={6} /></label>
@@ -181,10 +192,14 @@ function ApprovalEditor({ item, busy, mode, onResolve }: {
     </div>
     <footer className="approval-foot">
       <AgentMailLink mode={mode} threadId={item.thread_id} messageId={item.message_id} />
-      <button className="inbox-button" type="button" disabled={busy || expired} onClick={() => onResolve(item.approval_id, false)}>Decline</button>
-      {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || !text.trim()}
+      <button className="inbox-button" type="button" disabled={busy || expired} onClick={() => onResolve(item.approval_id, false)}>
+        {item.queued ? 'Cancel queued approval' : 'Decline'}
+      </button>
+      {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || item.queued}
+        onClick={() => onRegenerate(item.approval_id)}>Regenerate reply</button>}
+      {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || item.queued || incomplete || !text.trim()}
         onClick={() => onResolve(item.approval_id, true, { subject, text }, undefined, undefined, 'draft')}>Save as draft</button>}
-      <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || Boolean(canEditReply && (!subject.trim() || !text.trim())) ||
+      <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || item.queued || incomplete || Boolean(canEditReply && (!subject.trim() || !text.trim())) ||
         (canEditCalendar && (!start || !end || start >= end)) || batchEdits?.some((message) => !message.subject.trim() || !message.text.trim())}
         onClick={() => onResolve(item.approval_id, true, canEditReply ? { subject, text } : undefined,
           canEditCalendar ? { start: start + ':00Z', end: end + ':00Z' } : undefined, batchEdits)}>
@@ -195,8 +210,9 @@ function ApprovalEditor({ item, busy, mode, onResolve }: {
   </article>;
 }
 
-function ApprovalsView({ inboxId, revision, busy, onResolve }: {
+function ApprovalsView({ inboxId, revision, busy, onResolve, onRegenerate }: {
   inboxId: string; revision: number; busy: boolean; onResolve: Parameters<typeof ApprovalEditor>[0]['onResolve'];
+  onRegenerate: (id: string) => void;
 }) {
   const [priority, setPriority] = useState('');
   const [history, setHistory] = useState(false);
@@ -219,12 +235,15 @@ function ApprovalsView({ inboxId, revision, busy, onResolve }: {
     </div>}>
     {!page.loading && !page.error && !page.items.length && <Empty>{history ? 'No approvals match these filters.' : 'Nothing is waiting for you.'}</Empty>}
     <div className="approval-list">{page.items.map((item) => item.status === 'PENDING' ?
-      <ApprovalEditor key={item.approval_id} item={item} busy={busy} mode={mode} onResolve={onResolve} /> :
+      <ApprovalEditor key={item.approval_id + ':' + item.proposed_action.version} item={item} busy={busy} mode={mode}
+        onResolve={onResolve} onRegenerate={onRegenerate} /> :
       <details key={item.approval_id} className="inbox-item">
         <summary><Tag tone={item.status === 'APPROVED' ? 'green' : item.status === 'REVIEW_REQUIRED' ? 'amber' : 'neutral'}>{label(item.status)}</Tag>
           {' '}<strong>{playbookName(item.proposed_action.playbook)}</strong>{item.proposed_action.effectiveContact ? ' · ' + item.proposed_action.effectiveContact : ''}</summary>
         <p>{item.reason}</p>
         {item.reconciliation && <p>{item.reconciliation}</p>}
+        {item.meet_url?.startsWith('https://meet.google.com/') &&
+          <a className="inbox-text-link" href={item.meet_url} target="_blank" rel="noopener noreferrer">Open Google Meet</a>}
         <AgentMailLink mode={mode} threadId={item.thread_id} messageId={item.message_id} />
         {item.proposed_action.after && <dl className="inbox-fields">
           {Object.entries(item.proposed_action.after).filter(([field]) => !['id', 'etag'].includes(field)).map(([field, value]) =>
@@ -403,10 +422,11 @@ export function InboxWorkspace() {
     setError('');
     setNotice('');
     try {
-      const result = await action() as { run?: Run | null } | null;
+      const result = await action() as { run?: Run | null; queued?: boolean } | null;
       if (result?.run?.error) throw new Error(result.run.error === 'GOOGLE_REAUTH_REQUIRED'
         ? 'Reconnect this Google account in Connections.' : result.run.error);
-      if (message) setNotice(message);
+      if (result?.queued) setNotice('Approval queued. It will run after the current agent finishes.');
+      else if (message) setNotice(message);
     } catch (err) { setError(showError(err)); }
     finally {
       await Promise.all([reload(), refreshGoogleSession()]);
@@ -478,7 +498,7 @@ export function InboxWorkspace() {
       {!simple && <><GoogleAccountBar session={session} />
       <AgentSwitcherBar data={platformData} onError={reportError} />
       <section className="inbox-status" aria-label="Agent status">
-        <div><span>Status</span><Tag tone={halted ? 'red' : connected ? 'green' : 'amber'}>{halted ? 'Halted' : active ? 'Running' : connected ? 'Ready' : 'Connecting'}</Tag></div>
+        <div><span>Status</span><Tag tone={halted ? 'red' : connected ? 'green' : 'amber'}>{halted ? 'Halted' : !connected ? 'Reconnecting' : active ? 'Running' : 'Ready'}</Tag></div>
         <div><span>Data source</span><strong>{data?.mode === 'live' ? 'Gmail + Calendar' : data?.mode === 'sandbox' ? 'Sandbox' : '—'}</strong></div>
         <div><span>AI</span>{data ? <Tag tone={data.agent_mode === 'llm' ? 'green' : 'amber'}>{data.agent_mode === 'llm' ? data.agent_model : 'Not set'}</Tag> : '—'}</div>
         <div><span>Last successful run</span><strong>{when(data?.last_success?.completedAt)}</strong></div>
@@ -510,6 +530,7 @@ export function InboxWorkspace() {
         view === 'recipes' ? <RecipesView data={platformData} revision={platformRevision} onError={reportError}
           onTrace={(id) => void inspect(id, true)} /> :
         view === 'approvals' ? <ApprovalsView inboxId={inboxId} revision={revision} busy={busy || halted}
+          onRegenerate={(id) => void act(() => api('platform/approvals/' + id + '/regenerate', 'POST', {}), 'Reply regenerated. Review it before approving.')}
           onResolve={(id, approve, edit, calendarEdit, batchEdits, delivery) => void act(() => api(`approvals/${id}`, 'POST', { approve, edit, calendarEdit, batchEdits, delivery }),
             approve ? 'Approval recorded.' : 'Request rejected.')} /> :
         view === 'policy' ? <PolicyView reload={reload} /> :
