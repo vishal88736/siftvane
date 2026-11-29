@@ -60,7 +60,7 @@ export function statedSchedule(instruction: string): CompiledIntent['scheduleMod
   const text = instruction.toLowerCase();
   if (/\b(?:every day|daily|each day|each morning|every morning|every evening|each evening)\b/.test(text)) return 'daily';
   if (/\b(?:every week|weekly|each week)\b/.test(text)) return 'weekly';
-  return /\b(?:keep watching|keep (?:a )?(?:log|track|record)|every [a-z ]{1,40}?(?:i|we) (?:get|receive)|continuous(?:ly)?|monitor|whenever|as they arrive|every time|each time|any time|anytime|when(?:ever)? (?:i|we) (?:get|receive)|when (?:a |an )?new|(?:all|any) new|24\/7)(?![a-z])/.test(text)
+  return /\b(?:keep watching|watch (?:my|the|our) inbox|keep (?:a )?(?:log|track|record|running sheet)|whenever someone emails|every [a-z ]{1,40}?(?:i|we) (?:get|receive)|continuous(?:ly)?|monitor|whenever|as they arrive|every time|each time|any time|anytime|when(?:ever)? (?:i|we) (?:get|receive)|when (?:a |an )?new|(?:all|any) new|24\/7)(?![a-z])/.test(text)
     ? 'continuous' : 'one_shot';
 }
 
@@ -82,7 +82,8 @@ export function planFromProgram(input: { program: GenericStep[]; name: string; s
     version: 1, planner, template: 'generic', matched_playbooks: ['generic_program'], services,
     params: { program: valid, reasoning: input.reasoning?.slice(0, 1200) },
     steps: valid.map((entry) => step(entry.id, opService[entry.op], entry.op.replace('.', '_'), describeStep(entry).slice(0, 160),
-      'from' in entry && entry.from ? [entry.from] : [], entry.op === 'mail.draft_replies' || entry.op === 'mail.send' ? 2 : 0)),
+      'from' in entry && entry.from ? [entry.from] : [],
+      entry.op === 'mail.draft_replies' || entry.op === 'mail.send' || entry.op === 'calendar.schedule_meetings' ? 2 : 0)),
   };
   return { name: input.name.slice(0, 80), plan: workflowPlanSchema.parse(plan), services, scheduleMode: input.scheduleMode };
 }

@@ -1,7 +1,9 @@
+import type { BehaviorLearner } from './behavior.js';
+import type { AutonomyMode } from '@siftvane/shared';
 import type { McpCaller, Mode } from '../inbox/contracts.js';
 import type { InboxEngine, MissionContext, MissionOutcome } from '../inbox/engine.js';
 import { interactivePlan, planFromProgram, statedSchedule, type CompiledIntent, type WorkflowPlan } from './planner.js';
-import { llmPlan, type PlannerCall } from './llmPlanner.js';
+import { llmPlan, PlannerFailure, type PlannerCall } from './llmPlanner.js';
 import { ProgramExecutor } from './programExecutor.js';
 import type { AgentRecord, AgentState, PlatformService, ScheduleMode, Service, SourceCli } from './service.js';
 import { RecipeService } from './recipes.js';
@@ -11,6 +13,12 @@ const errorCode = (error: unknown) => {
   const message = error instanceof Error ? error.message : '';
   return /^[A-Z][A-Z0-9_]{2,70}$/.test(message) ? message : 'AGENT_STEP_FAILED';
 };
+
+const retryableRunError = (code: string) =>
+  ['GOOGLE_TOKEN_REFRESH_UNAVAILABLE', 'GOOGLE_API_UNAVAILABLE', 'GOOGLE_RATE_LIMIT', 'GMAIL_SCAN_LIMIT', 'CURSOR_MODEL_UNAVAILABLE'].includes(code) ||
+  /^(?:GMAIL|GOOGLE_WORKSPACE|CALENDAR_(?:LIST|READ|WRITE))_(?:429|5\d{2})$/.test(code);
+
+const scheduleInterval = (mode: ScheduleMode) => mode === 'continuous' ? 300 : mode === 'daily' ? 86_400 : mode === 'weekly' ? 604_800 : null;
 
 export function modeFor(inboxId: string): Mode {
   return inboxId === 'sandbox' ? 'sandbox' : `live:${inboxId}`;
@@ -40,7 +48,7 @@ export class MissionRunner {
   readonly recipes: RecipeService;
 
   constructor(private readonly engine: InboxEngine, private readonly platform: PlatformService,
-    private readonly options: { webOrigin: string; tickMs?: number }) {
+    private readonly options: { webOrigin: string; tickMs?: number; behavior?: BehaviorLearner }) {
     this.recipes = new RecipeService(engine, platform, this);
     engine.on('state', (state: { halted?: boolean }) => {
       if (state?.halted === true) this.platform.haltAll('KILL_SWITCH_ENGAGED');
@@ -78,6 +86,7 @@ export class MissionRunner {
     try {
       this.platform.recoverAgentRuns();
       if (this.engine.halted()) return;
+      this.options.behavior?.refreshDue();
       for (const agent of this.platform.waitingAgents()) {
         if (agent.state.phase === 'awaiting_photo_selection') await this.checkPicker(agent);
         else this.checkApprovals(agent);
@@ -107,17 +116,20 @@ export class MissionRunner {
     try {
       planned = await llmPlan(this.engine.agent, instruction, inboxId === 'sandbox' ? 'sandbox' : 'live', undefined, (call) => calls.push(call));
     } catch (error) {
+      if (error instanceof PlannerFailure && error.message === 'PLANNER_ACTION_DROPPED') throw error;
       throw new Error(/^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
     }
     const stated = statedSchedule(instruction);
-    const scheduleMode = planned.scheduleMode === 'one_shot' && stated !== 'one_shot' ? stated : planned.scheduleMode;
+    const tracksMeetings = planned.program.some((step) => step.op === 'calendar.schedule_meetings');
+    const scheduleMode = planned.scheduleMode !== 'one_shot' ? planned.scheduleMode :
+      stated !== 'one_shot' ? stated : tracksMeetings && !/\b(?:just once|only once|one[- ]time|one[- ]off)\b/i.test(instruction) ? 'continuous' : 'one_shot';
     return { compiled: planFromProgram({ program: planned.program, name: planned.name, scheduleMode, reasoning: planned.reasoning },
       instruction, 'llm-planner'), fallback: null, repairs: planned.issues };
   }
 
   async provision(input: {
     userId: string; inboxId: string; instruction: string; agentName?: string; services?: string[]; scheduleMode?: ScheduleMode;
-    intervalSeconds?: number; autoSwitch: boolean; sourceCli: SourceCli; switchedBy: 'cli_auto' | 'web_ui';
+    intervalSeconds?: number; autonomyMode?: AutonomyMode; autoSwitch: boolean; sourceCli: SourceCli; switchedBy: 'cli_auto' | 'web_ui';
     authorize?: (compiled: CompiledIntent, services: Service[]) => void;
   }) {
     this.engine.guard();
@@ -130,8 +142,8 @@ export class MissionRunner {
     input.authorize?.(compiled, services);
     const agent = this.platform.createAgent({
       userId: input.userId, inboxId: input.inboxId, name: input.agentName?.trim() || compiled.name, goal: input.instruction,
-      sourceCli: input.sourceCli, services, plan: compiled.plan, scheduleMode,
-      intervalSeconds: input.intervalSeconds ?? (scheduleMode === 'continuous' ? 300 : scheduleMode === 'daily' ? 86_400 : scheduleMode === 'weekly' ? 604_800 : null),
+      sourceCli: input.sourceCli, services, plan: compiled.plan, scheduleMode, autonomyMode: input.autonomyMode,
+      intervalSeconds: scheduleMode === 'one_shot' ? null : input.intervalSeconds ?? scheduleInterval(scheduleMode),
       state: calls.length ? { planning_calls: calls } : undefined,
     });
     this.platform.log({ userId: input.userId, agentId: agent.id, runId: null, service: 'system', action: 'compile_plan',
@@ -145,6 +157,7 @@ export class MissionRunner {
     }
     const switched = input.autoSwitch ? this.platform.switchAgent(input.userId, agent.id, input.switchedBy,
       input.switchedBy === 'cli_auto' ? `Auto-switched after ${input.sourceCli} provisioned "${agent.name}"` : `Created "${agent.name}" from the web console`) : null;
+    this.options.behavior?.queueOnActivity(input.inboxId);
     setImmediate(() => void this.tick());
     return {
       agent_id: agent.id, name: agent.name, status: agent.status, switched: Boolean(switched),
@@ -202,6 +215,35 @@ export class MissionRunner {
     return updated;
   }
 
+  resumeAgent(agent: AgentRecord) {
+    this.engine.guard();
+    if (!['paused', 'halted', 'completed'].includes(agent.status)) throw new Error('AGENT_ALREADY_ACTIVE');
+    const updated = this.platform.updateAgentIfStatus(agent.id, agent.status, (current) => {
+      if (current.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
+      const waiting = current.schedule_mode === 'one_shot' && current.state.pending_approvals.some((id) => this.engine.store.approval(id)?.status === 'PENDING');
+      return { status: waiting ? 'input_required' : 'active', next_run_at: waiting ? null : new Date().toISOString(),
+        state: current.status === 'completed' ? { ...current.state, phase: 'start' } : current.state };
+    });
+    if (!updated) throw new Error('AGENT_STATUS_CHANGED');
+    setImmediate(() => void this.tick());
+    return updated;
+  }
+
+  updateAgentSchedule(agent: AgentRecord, mode: ScheduleMode, intervalSeconds?: number, autonomyMode?: AutonomyMode) {
+    this.engine.guard();
+    if (agent.status === 'archived' || agent.state.interactive) throw new Error('AGENT_NOT_AVAILABLE');
+    const interval = mode === 'one_shot' ? null : intervalSeconds ?? scheduleInterval(mode);
+    const result = this.platform.updateAgentIfStatus(agent.id, agent.status, (current) => {
+      if (current.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
+      const waitingForPhotos = current.status === 'input_required' && current.state.phase === 'awaiting_photo_selection';
+      const active = current.status === 'active' || current.status === 'input_required' && mode !== 'one_shot' && !waitingForPhotos;
+      return { schedule_mode: mode, interval_seconds: interval, autonomy_mode: autonomyMode ?? current.autonomy_mode,
+        status: active ? 'active' : current.status, next_run_at: active ? new Date(Date.now() + (interval ?? 0) * 1000).toISOString() : null };
+    });
+    if (!result) throw new Error('AGENT_STATUS_CHANGED');
+    return result;
+  }
+
   private checkApprovals(agent: AgentRecord) {
     const statuses = agent.state.pending_approvals.map((id) => {
       const approval = this.engine.store.approval(id);
@@ -238,7 +280,7 @@ export class MissionRunner {
 
   private afterRun(agent: AgentRecord): Pick<AgentRecord, 'status' | 'next_run_at'> {
     if (agent.schedule_mode === 'one_shot') return { status: 'completed', next_run_at: null };
-    const seconds = agent.interval_seconds ?? (agent.schedule_mode === 'daily' ? 86_400 : agent.schedule_mode === 'weekly' ? 604_800 : 300);
+    const seconds = agent.interval_seconds ?? scheduleInterval(agent.schedule_mode) ?? 300;
     return { status: 'active', next_run_at: new Date(Date.now() + seconds * 1000).toISOString() };
   }
 
@@ -251,6 +293,7 @@ export class MissionRunner {
     let phase = candidate.state.phase;
     let notes: string[] = [];
     let observed: AgentState['observed'];
+    let mailCursor: AgentState['mail_cursor'];
     const failures = new Set<string>();
     const track = async (action: Promise<MissionOutcome>) => {
       const outcome = await action;
@@ -285,7 +328,8 @@ export class MissionRunner {
       pending = [...new Set([...pending, ...result.pending])];
       phase = result.phase;
       notes = result.notes;
-      observed = (result as { observed?: AgentState['observed'] }).observed;
+      observed = result.observed;
+      mailCursor = result.mailCursor;
       if (failures.size) {
         notes = [...notes, ...failures];
         context.record('CHECK', { outcome: 'REQUESTED_ACTION_UNVERIFIED', errors: [...failures] });
@@ -304,6 +348,8 @@ export class MissionRunner {
     this.platform.finishAgentRun(id, run.id, (agent) => {
       const state = { ...agent.state, phase, pending_approvals: activeApprovals, last_error: failure, notes: [...new Set([...notes, ...failures])],
         ...(observed ? { observed } : {}),
+        ...(run.status === 'COMPLETED' && !failure && phase !== 'awaiting_photo_selection'
+          ? { consecutive_interruptions: 0, ...(mailCursor ? { mail_cursor: { ...agent.state.mail_cursor, ...mailCursor } } : {}) } : {}),
         ...(phase !== agent.state.phase ? { phase_started_at: new Date().toISOString() } : {}) };
       if (run.status === 'HALTED' || this.engine.halted()) return { status: 'halted', next_run_at: null, state };
       // A watcher (continuous/daily/weekly) keeps watching while its review items wait: each new email gets its own
@@ -312,6 +358,10 @@ export class MissionRunner {
         const open = [...new Set([...agent.state.pending_approvals, ...activeApprovals])]
           .filter((approvalId) => this.engine.store.approval(approvalId)?.status === 'PENDING');
         return { ...this.afterRun(agent), state: { ...state, phase: 'start', pending_approvals: open } };
+      }
+      if (failure && agent.schedule_mode !== 'one_shot' && retryableRunError(failure)) {
+        return { status: 'active', next_run_at: new Date(Date.now() + 60_000).toISOString(),
+          state: { ...state, pending_approvals: [...new Set([...agent.state.pending_approvals, ...activeApprovals])] } };
       }
       if (activeApprovals.length) return { status: 'input_required', next_run_at: null,
         state: { ...state, phase: phase === 'start' ? 'awaiting_review' : phase } };

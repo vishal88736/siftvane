@@ -22,7 +22,7 @@ export type WorkspaceState =
   | { type: 'drive_file'; name: string; folder: string | null; mime: string; bytes: number; md5: string; source?: ContentSource;
       content_scan?: { secret: boolean; injection: boolean; extracted: boolean } }
   | { type: 'google_sheet'; title: string; folder: string | null; tabs: SheetTab[] }
-  | { type: 'google_doc'; title: string; folder: string | null; sections: DocSection[] };
+  | { type: 'google_doc'; title: string; folder: string | null; sections: DocSection[]; section_edit?: 'append' | 'replace_section' };
 
 export interface WriteReceipt {
   externalId: string;
@@ -74,7 +74,7 @@ export function titleOf(state: WorkspaceState) {
 /** Snapshot used for read-back verification: content sources are dispatch hints, not provider state. */
 export function verifiedState(state: WorkspaceState | Snapshot): Snapshot {
   if (!state) return null;
-  const { source: _source, content_scan: _scan, ...rest } = state as Record<string, unknown>;
+  const { source: _source, content_scan: _scan, section_edit: _sectionEdit, ...rest } = state as Record<string, unknown>;
   if (rest.type === 'google_sheet') {
     rest.tabs = (rest.tabs as SheetTab[]).map((tab) => ({ ...tab, rows: tab.rows.map(trimRow) }));
   }

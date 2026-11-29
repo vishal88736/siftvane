@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS user_agents (
   workflow_plan_json TEXT NOT NULL,
   schedule_mode TEXT NOT NULL CHECK (schedule_mode IN ('one_shot','continuous','daily','weekly')),
   interval_seconds INTEGER,
+  autonomy_mode TEXT NOT NULL DEFAULT 'approval' CHECK (autonomy_mode IN ('approval','autonomous_allowlist','autonomous_verified')),
   status TEXT NOT NULL CHECK (status IN ('active','input_required','paused','completed','halted','archived')),
   run_count INTEGER NOT NULL DEFAULT 0,
   last_run_at TEXT,
@@ -40,7 +41,8 @@ CREATE TABLE IF NOT EXISTS behavior_profiles (
   built_by TEXT NOT NULL,
   source_count INTEGER NOT NULL DEFAULT 0,
   built_at TEXT,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS agent_switch_history (
@@ -69,7 +71,9 @@ CREATE TABLE IF NOT EXISTS agent_execution_logs (
   policy_rule_id TEXT NOT NULL,
   verified INTEGER NOT NULL CHECK (verified IN (0,1)),
   trace_step_hash TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  thread_id TEXT,
+  message_id TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_logs_user ON agent_execution_logs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS agent_logs_agent ON agent_execution_logs(agent_id, step_index);

@@ -201,7 +201,8 @@ export class SandboxWorkspaceAdapter implements WorkspaceAdapter {
 type DriveFile = { id: string; name: string; mimeType: string; parents?: string[]; trashed?: boolean; size?: string; md5Checksum?: string };
 type DocBody = {
   title: string;
-  body: { content: Array<{ endIndex: number; paragraph?: { paragraphStyle?: { namedStyleType?: string }; elements: Array<{ textRun?: { content: string } }> } }> };
+  revisionId?: string;
+  body: { content: Array<{ startIndex?: number; endIndex: number; paragraph?: { paragraphStyle?: { namedStyleType?: string }; elements: Array<{ textRun?: { content: string } }> } }> };
 };
 
 const folderMime = 'application/vnd.google-apps.folder';
@@ -277,7 +278,7 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
     const titles = meta.sheets.map((sheet) => sheet.properties.title);
     if (!titles.length) return [];
     const query = new URLSearchParams({ valueRenderOption: 'UNFORMATTED_VALUE', majorDimension: 'ROWS' });
-    for (const title of titles) query.append('ranges', `'${title.replace(/'/g, "''")}'!A1:Z1000`);
+    for (const title of titles) query.append('ranges', `'${title.replace(/'/g, "''")}'`);
     const values = await this.call<{ valueRanges: { values?: Cell[][] }[] }>(capability,
       'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(id) + '/values:batchGet?' + query);
     return titles.map((name, index) => {
@@ -332,19 +333,46 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
       return { externalId: id, url: urls.drive_file(id) };
     }
     if (after.type === 'google_sheet') {
+      const gridSize = (tab: SheetTab) => ({
+        rowCount: tab.rows.length + 1,
+        columnCount: tab.rows.reduce((size, row) => Math.max(size, row.length), tab.headers.length),
+      });
+      const gridProperties = (tab: SheetTab) => {
+        const size = gridSize(tab);
+        return { rowCount: Math.max(1000, size.rowCount), columnCount: Math.max(26, size.columnCount) };
+      };
       if (!id) {
         id = (await this.call<{ spreadsheetId: string }>('sheets:write', 'https://sheets.googleapis.com/v4/spreadsheets', {
-          method: 'POST', signal, body: JSON.stringify({ properties: { title: after.title }, sheets: after.tabs.map((tab) => ({ properties: { title: tab.name } })) }),
+          method: 'POST', signal, body: JSON.stringify({ properties: { title: after.title }, sheets: after.tabs.map((tab) => ({ properties: { title: tab.name, gridProperties: gridProperties(tab) } })) }),
         })).spreadsheetId;
         onCreated?.({ externalId: id, url: urls.google_sheet(id) });
         await this.move(id, after.folder, signal);
       }
       const existing = before?.type === 'google_sheet' ? (before.tabs as SheetTab[]) : [];
-      const missing = after.tabs.filter((tab) => !existing.some((item) => item.name === tab.name));
-      if (before && missing.length) {
-        await this.call('sheets:write', 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(id) + ':batchUpdate', {
-          method: 'POST', signal, body: JSON.stringify({ requests: missing.map((tab) => ({ addSheet: { properties: { title: tab.name } } })) }),
-        });
+      if (before) {
+        const book = await this.call<{ sheets?: { properties: { title: string; sheetId?: number;
+          gridProperties?: { rowCount: number; columnCount: number } } }[] }>('sheets:write',
+          'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(id) + '?fields=sheets.properties(title,sheetId,gridProperties)');
+        const grids = new Map((book.sheets ?? []).map(({ properties }) => [properties.title, properties]));
+        const requests: unknown[] = [];
+        for (const tab of after.tabs) {
+          const grid = grids.get(tab.name);
+          if (!grid) {
+            requests.push({ addSheet: { properties: { title: tab.name, gridProperties: gridProperties(tab) } } });
+          } else if (grid.sheetId !== undefined && grid.gridProperties) {
+            const { rowCount, columnCount } = gridSize(tab);
+            for (const [dimension, length] of [
+              ['ROWS', rowCount - grid.gridProperties.rowCount], ['COLUMNS', columnCount - grid.gridProperties.columnCount],
+            ] as const) {
+              if (length > 0) requests.push({ appendDimension: { sheetId: grid.sheetId, dimension, length } });
+            }
+          }
+        }
+        if (requests.length) {
+          await this.call('sheets:write', 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(id) + ':batchUpdate', {
+            method: 'POST', signal, body: JSON.stringify({ requests }),
+          });
+        }
       }
       const updates: { range: string; majorDimension: 'ROWS'; values: (Cell | null)[][] }[] = [];
       for (const tab of after.tabs) {
@@ -380,8 +408,12 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
       await this.move(id, after.folder, signal);
     }
     const doc = await this.call<DocBody>('docs:write', 'https://docs.googleapis.com/v1/documents/' + encodeURIComponent(id), { signal });
-    await this.call('docs:write', 'https://docs.googleapis.com/v1/documents/' + encodeURIComponent(id) + ':batchUpdate', {
-      method: 'POST', signal, body: JSON.stringify({ requests: rewriteRequests(doc, after.sections) }),
+    if (before?.type === 'google_doc' && canonicalJson(parseSections(doc)) !== canonicalJson(before.sections)) {
+      throw new Error('WORKSPACE_TARGET_CHANGED');
+    }
+    const requests = sectionRequests(doc, after.sections, after.section_edit);
+    if (requests.length) await this.call('docs:write', 'https://docs.googleapis.com/v1/documents/' + encodeURIComponent(id) + ':batchUpdate', {
+      method: 'POST', signal, body: JSON.stringify({ requests, ...(doc.revisionId ? { writeControl: { requiredRevisionId: doc.revisionId } } : {}) }),
     });
     return { externalId: id, url: urls.google_doc(id) };
   }
@@ -534,34 +566,107 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
   }
 }
 
-export function parseSections(doc: DocBody): DocSection[] {
-  const sections: DocSection[] = [];
-  for (const block of doc.body.content) {
-    if (!block.paragraph) continue;
-    const text = block.paragraph.elements.map((element) => element.textRun?.content ?? '').join('').replace(/\n$/, '');
-    if (block.paragraph.paragraphStyle?.namedStyleType === 'HEADING_2') sections.push({ heading: text.trim(), text: '' });
-    else if (sections.length) sections[sections.length - 1].text += (sections[sections.length - 1].text ? '\n' : '') + text;
-  }
-  return sections.map((section) => ({ heading: section.heading, text: section.text.trim() }));
+interface LocatedSection extends DocSection {
+  headingStart: number;
+  contentStart: number;
+  end: number;
+  endsInParagraph: boolean;
 }
 
-function rewriteRequests(doc: DocBody, sections: DocSection[]) {
-  const end = doc.body.content.at(-1)?.endIndex ?? 1;
-  const requests: unknown[] = [];
-  if (end > 2) requests.push({ deleteContentRange: { range: { startIndex: 1, endIndex: end - 1 } } });
-  let text = '';
-  const headings: Array<[number, number]> = [];
-  for (const section of sections) {
-    const start = 1 + text.length;
-    text += section.heading + '\n';
-    headings.push([start, 1 + text.length]);
-    text += section.text.trim() + '\n';
+function docSections(doc: DocBody) {
+  const sections: LocatedSection[] = [];
+  let current: LocatedSection | undefined;
+  let previousEnd = 1;
+  for (const block of doc.body.content) {
+    const start = block.startIndex ?? previousEnd;
+    previousEnd = block.endIndex;
+    const style = block.paragraph?.paragraphStyle?.namedStyleType;
+    const text = block.paragraph?.elements.map((element) => element.textRun?.content ?? '').join('').replace(/\n$/, '') ?? '';
+    if (style === 'HEADING_1' || style === 'HEADING_2') {
+      current = undefined;
+      if (style === 'HEADING_2') {
+        current = { heading: text.trim(), text: '', headingStart: start, contentStart: block.endIndex, end: block.endIndex, endsInParagraph: false };
+        sections.push(current);
+      }
+    } else if (current) {
+      current.end = block.endIndex;
+      current.endsInParagraph = Boolean(block.paragraph);
+      if (block.paragraph) current.text += text + '\n';
+    }
   }
-  if (!text) return requests;
-  requests.push({ insertText: { location: { index: 1 }, text } });
-  requests.push({ updateParagraphStyle: { range: { startIndex: 1, endIndex: 1 + text.length }, paragraphStyle: { namedStyleType: 'NORMAL_TEXT' }, fields: 'namedStyleType' } });
-  for (const [startIndex, endIndex] of headings) {
-    requests.push({ updateParagraphStyle: { range: { startIndex, endIndex }, paragraphStyle: { namedStyleType: 'HEADING_2' }, fields: 'namedStyleType' } });
+  return sections.map((section) => ({ ...section, text: section.text.trim() }));
+}
+
+export function parseSections(doc: DocBody): DocSection[] {
+  return docSections(doc).map(({ heading, text }) => ({ heading, text }));
+}
+
+function sectionRequests(doc: DocBody, desired: DocSection[], mode?: 'append' | 'replace_section') {
+  const current = docSections(doc);
+  const lastIndex = Math.max(1, (doc.body.content.at(-1)?.endIndex ?? 2) - 1);
+  const requests: unknown[] = [];
+  const insert = (index: number, text: string) => requests.push({ insertText: { location: { index }, text } });
+  const remove = (startIndex: number, endIndex: number) => {
+    if (endIndex > startIndex) requests.push({ deleteContentRange: { range: { startIndex, endIndex } } });
+  };
+  const style = (startIndex: number, endIndex: number, namedStyleType: 'HEADING_2' | 'NORMAL_TEXT') => {
+    if (endIndex > startIndex) requests.push({ updateParagraphStyle: { range: { startIndex, endIndex },
+      paragraphStyle: { namedStyleType }, fields: 'namedStyleType' } });
+  };
+
+  // Append new sections first at the highest index. Edit existing sections back-to-front below.
+  const byHeading = new Map<string, DocSection[]>();
+  for (const section of desired) {
+    const matching = byHeading.get(section.heading) ?? [];
+    matching.push(section);
+    byHeading.set(section.heading, matching);
+  }
+  const pairs = current.map((section) => ({ section, next: byHeading.get(section.heading)?.shift() }));
+  const unused = new Set([...byHeading.values()].flat());
+  const additions = desired.filter((section) => unused.has(section));
+  if (additions.length) {
+    let text = lastIndex > 1 ? '\n' : '';
+    const styles: Array<{ heading: number; headingLength: number; body: number; bodyLength: number }> = [];
+    for (const section of additions) {
+      const heading = lastIndex + text.length;
+      text += section.heading + '\n';
+      const body = lastIndex + text.length;
+      text += section.text + '\n';
+      styles.push({ heading, headingLength: section.heading.length, body, bodyLength: section.text.length });
+    }
+    insert(lastIndex, text.slice(0, -1));
+    for (const span of styles) {
+      style(span.heading, span.heading + span.headingLength, 'HEADING_2');
+      style(span.body, span.body + span.bodyLength, 'NORMAL_TEXT');
+    }
+  }
+
+  for (const { section, next } of pairs.reverse()) {
+    if (next?.text === section.text) continue;
+    if (!next) {
+      remove(section.headingStart, Math.min(section.end, lastIndex));
+      continue;
+    }
+    // Preserve the boundary newline of the target's last paragraph so Docs never merges it with the next heading.
+    const hasBoundary = section.endsInParagraph || section.end > lastIndex;
+    const end = Math.min(section.end - Number(section.endsInParagraph), lastIndex);
+    const index = Math.min(section.contentStart, lastIndex);
+    const prefix = section.contentStart > lastIndex ? '\n' : '';
+    const suffix = hasBoundary ? '' : '\n';
+    const grows = Boolean(section.text && next.text.startsWith(section.text + '\n\n'));
+    if (mode === 'append' || (mode === undefined && grows)) {
+      if (section.text && !grows) throw new Error('DOC_APPEND_CONTENT_CHANGED');
+      const added = grows ? next.text.slice(section.text.length + 2) : next.text;
+      const separator = grows ? (hasBoundary ? '\n\n' : '\n') : prefix;
+      insert(end, separator + added + suffix);
+      style(end + separator.length, end + separator.length + added.length, 'NORMAL_TEXT');
+      continue;
+    }
+    remove(index, end);
+    if (next.text) {
+      insert(index, prefix + next.text + suffix);
+      style(index + prefix.length, index + prefix.length + next.text.length, 'NORMAL_TEXT');
+    }
   }
   return requests;
 }

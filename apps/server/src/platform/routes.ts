@@ -1,3 +1,5 @@
+import { PlannerFailure } from './llmPlanner.js';
+import { autonomyModes } from '@siftvane/shared';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
@@ -10,7 +12,7 @@ import { recipeComputedSchema, recipeRuleSchema } from './recipes.js';
 import type { MissionRunner } from './runner.js';
 import { services, type PlatformService } from './service.js';
 import type { AiSettings } from './aiSettings.js';
-import { gmailCorpus, sandboxCorpus, writeProfile } from './behavior.js';
+import type { BehaviorLearner } from './behavior.js';
 import { agentProviders } from '../inbox/agentConfig.js';
 
 const agentId = z.object({ id: z.string().uuid() });
@@ -26,9 +28,9 @@ export function viewer(request: FastifyRequest, accounts: GoogleAccounts, config
 
 /** Website system-of-record API for users, agents, agent switches, execution logs, and Workspace artifacts. */
 export function registerPlatformRoutes(app: FastifyInstance, deps: {
-  inbox: InboxEngine; platform: PlatformService; missions: MissionRunner; accounts: GoogleAccounts; config: SiftvaneConfig; ai?: AiSettings;
+  inbox: InboxEngine; platform: PlatformService; missions: MissionRunner; accounts: GoogleAccounts; config: SiftvaneConfig; ai?: AiSettings; behavior: BehaviorLearner;
 }) {
-  const { inbox, platform, missions, accounts, config, ai } = deps;
+  const { inbox, platform, missions, accounts, config, ai, behavior } = deps;
   /** In live mode only a signed-in user may change server-wide settings. */
   const owner = (request: FastifyRequest) => {
     const who = viewer(request, accounts, config);
@@ -45,45 +47,33 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
     });
     router.setErrorHandler((error, _request, reply) => {
       const message = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'PLATFORM_OPERATION_FAILED';
-      const code = error instanceof ZodError ? 400 : message === 'INBOX_HALTED' ? 423 : /^AI_(?:MODEL_UNAVAILABLE|PLAN_UNUSABLE|PROVIDER_REQUIRED)$/.test(message) ? 503 :
-        /NOT_AVAILABLE/.test(message) ? 404 :
+      const code = message === 'PLANNER_ACTION_DROPPED' ? 422 : error instanceof ZodError ? 400 : message === 'INBOX_HALTED' ? 423 : /^AI_(?:MODEL_UNAVAILABLE|PLAN_UNUSABLE|PROVIDER_REQUIRED)$/.test(message) ? 503 :
+        /NOT_AVAILABLE/.test(message) ? 404 : message === 'OWNER_EMAIL_UNAVAILABLE' ? 409 :
         /AI_KEY_REQUIRED|AI_KEY_STORAGE_UNAVAILABLE|SIGN_IN_REQUIRED|ALREADY|INVALID|NOT_ALLOWED|NOT_READY|NOT_WAITING|NOT_ESCALATED|DUPLICATE|UNKNOWN_FIELD|SANDBOX_ONLY|AGENT_(?:RUN_STOPPING|STATUS_CHANGED)/.test(message) ? 409 : 500;
-      reply.code(code).send({ error: error instanceof ZodError ? 'INVALID_INPUT' : message });
+      reply.code(code).send({ error: error instanceof ZodError ? 'INVALID_INPUT' : message,
+        ...(error instanceof PlannerFailure && error.issues ? { issues: error.issues } : {}) });
     });
 
     router.get('/api/inbox/platform/me', async (request) => {
       const who = viewer(request, accounts, config);
       return { ...platform.profile(who.userId, who.inboxId), signed_in: who.signedIn, halted: inbox.halted() };
     });
-    // behavior.md: built from the user's own replies (in the background), then theirs to edit.
-    const building = new Set<string>();
-    const buildBehavior = (inboxId: string) => {
-      if (building.has(inboxId)) return;
-      building.add(inboxId);
-      void (async () => {
-        const owner = inboxId === 'sandbox' ? null : accounts.connection(inboxId)?.email;
-        const corpus = inboxId === 'sandbox' || !owner ? sandboxCorpus(inbox) : await gmailCorpus(accounts, inbox, inboxId, owner);
-        const written = await writeProfile(inbox, corpus);
-        platform.setBehaviorProfile(inboxId, written.markdown, { by: written.by, count: corpus.pairs.length });
-      })().catch(() => undefined).finally(() => building.delete(inboxId));
-    };
     router.get('/api/inbox/platform/behavior', async (request) => {
       const { inboxId } = viewer(request, accounts, config);
       const profile = platform.behaviorProfile(inboxId);
-      if (!profile.updated_at && !inbox.halted()) buildBehavior(inboxId);
-      return { ...profile, building: building.has(inboxId) };
+      if (!profile.updated_at && !inbox.halted()) behavior.queue(inboxId);
+      return { ...profile, ...behavior.status(inboxId) };
     });
     router.put('/api/inbox/platform/behavior', async (request) => {
       const { inboxId } = owner(request);
       const { markdown } = z.object({ markdown: z.string().max(12_000) }).strict().parse(request.body);
       inbox.guard();
-      return { ...platform.setBehaviorProfile(inboxId, markdown), building: building.has(inboxId) };
+      return { ...platform.setBehaviorProfile(inboxId, markdown), ...behavior.status(inboxId) };
     });
     router.post('/api/inbox/platform/behavior/rebuild', async (request) => {
       const { inboxId } = owner(request);
-      inbox.guard();
-      buildBehavior(inboxId);
-      return { ...platform.behaviorProfile(inboxId), building: true };
+      behavior.queue(inboxId, true);
+      return { ...platform.behaviorProfile(inboxId), ...behavior.status(inboxId) };
     });
     router.get('/api/inbox/platform/ai-provider', async () => {
       if (!ai) throw new Error('AI_SETTINGS_NOT_AVAILABLE');
@@ -124,16 +114,25 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
       const who = viewer(request, accounts, config);
       const input = z.object({
         instruction: z.string().trim().min(4).max(4000), name: z.string().trim().max(80).optional(),
-        services: z.array(z.enum(services)).max(6).optional(), schedule_mode: z.enum(['one_shot', 'continuous', 'daily', 'weekly']).optional(),
+        autonomy_mode: z.enum(autonomyModes).optional(), services: z.array(z.enum(services)).max(6).optional(), schedule_mode: z.enum(['one_shot', 'continuous', 'daily', 'weekly']).optional(),
       }).strict().parse(request.body);
       return await missions.provision({ userId: who.userId, inboxId: who.inboxId, instruction: input.instruction, agentName: input.name,
-        services: input.services, scheduleMode: input.schedule_mode, autoSwitch: true, sourceCli: 'web', switchedBy: 'web_ui' });
+        services: input.services, scheduleMode: input.schedule_mode, autonomyMode: input.autonomy_mode, autoSwitch: true, sourceCli: 'web', switchedBy: 'web_ui' });
     });
     router.post('/api/inbox/platform/agents/:id/switch', async (request) => {
       const who = viewer(request, accounts, config);
       const { id } = agentId.parse(request.params);
       const { reason } = z.object({ reason: z.string().trim().max(300).optional() }).strict().parse(request.body ?? {});
       return platform.switchAgent(who.userId, id, 'web_ui', reason || 'Switched from the web console');
+    });
+    router.patch('/api/inbox/platform/agents/:id/autonomy', async (request) => {
+      const { userId } = viewer(request, accounts, config);
+      const { id } = agentId.parse(request.params);
+      const { autonomy_mode } = z.object({ autonomy_mode: z.enum(autonomyModes) }).strict().parse(request.body);
+      inbox.guard();
+      const agent = platform.ownedAgent(userId, id);
+      if (agent.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
+      return platform.updateAgent(agent.id, { autonomy_mode });
     });
     router.post('/api/inbox/platform/agents/:id/:action', async (request) => {
       const who = viewer(request, accounts, config);
@@ -144,25 +143,17 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
         return missions.stopAgent(agent, false);
       }
       if (action === 'cancel') return missions.stopAgent(agent, true);
-      if (!['paused', 'halted', 'completed'].includes(agent.status)) throw new Error('AGENT_ALREADY_ACTIVE');
-      if (agent.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
-      inbox.guard();
-      const updated = platform.updateAgentIfStatus(id, agent.status, (current) => {
-        if (current.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
-        // A one-off agent with open approvals waits for them; a watcher keeps watching while they wait.
-        const waiting = current.state.pending_approvals.length > 0 && current.schedule_mode === 'one_shot';
-        return { status: waiting ? 'input_required' : 'active', next_run_at: waiting ? null : new Date().toISOString(),
-          state: current.status === 'completed' ? { ...current.state, phase: 'start' } : current.state };
-      });
-      if (!updated) throw new Error('AGENT_STATUS_CHANGED');
-      setImmediate(() => void missions.tick());
-      return updated;
+      return missions.resumeAgent(agent);
     });
     router.get('/api/inbox/platform/switches', async (request) => ({ switches: platform.switches(viewer(request, accounts, config).userId) }));
     router.get('/api/inbox/platform/logs', async (request) => {
       const query = z.object({ agent_id: z.string().uuid().optional(), service: z.enum([...services, 'policy', 'system']).optional(),
-        limit: z.coerce.number().int().min(1).max(500).optional() }).strict().parse(request.query);
-      return { logs: platform.logs(viewer(request, accounts, config).userId, { agentId: query.agent_id, service: query.service, limit: query.limit }) };
+        before_id: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(500).default(100) }).strict().parse(request.query);
+      const who = viewer(request, accounts, config);
+      const entries = platform.logs(who.userId, { agentId: query.agent_id, service: query.service, inboxId: who.inboxId,
+        limit: query.limit + 1, beforeId: query.before_id });
+      const logs = entries.slice(0, query.limit);
+      return { logs, next_before_id: entries.length > query.limit ? logs.at(-1)!.id : null };
     });
     router.get('/api/inbox/platform/artifacts', async (request) => {
       const { agent_id } = z.object({ agent_id: z.string().uuid().optional() }).strict().parse(request.query);

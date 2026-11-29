@@ -5,6 +5,7 @@ import { address, stripHtml } from '../inbox/reader.js';
 import { GmailLiveAdapter } from '../mail/gmail.js';
 import { sandboxOwner, type ReaderMessage } from '../sandbox/seed.js';
 import { sanitizeText } from '../workspace/sanitize.js';
+import type { PlatformService } from './service.js';
 import { callModel } from './llmPlanner.js';
 
 /** One email the user answered, with their answer. */
@@ -26,16 +27,20 @@ export function sandboxCorpus(engine: InboxEngine): Corpus {
 }
 
 /** Live Gmail: recent sent replies with the message each one answered, and recent inbox mail with no reply. */
-export async function gmailCorpus(accounts: GoogleAccounts, engine: InboxEngine, inboxId: string, owner: string): Promise<Corpus> {
+export async function gmailCorpus(accounts: GoogleAccounts, engine: InboxEngine, inboxId: string, owner: string, signal?: AbortSignal): Promise<Corpus> {
+  if (inboxId === 'sandbox' || !owner.trim()) throw new Error('OWNER_EMAIL_UNAVAILABLE');
   const gmail = new GmailLiveAdapter(accounts, inboxId, engine.guard);
-  const sent = (await gmail.listMessages('in:sent newer_than:180d', 50)).filter((message) => /^\s*re:/i.test(message.subject));
+  const sent = (await gmail.listMessages('in:sent newer_than:180d', 50, signal)).filter((message) => !message.automated);
   const threads = [...new Set(sent.map((message) => message.threadId))].slice(0, 40);
   const items: Item[] = [];
   for (const id of threads) {
-    const thread = await gmail.getThread(id).catch(() => null);
-    for (const message of thread?.messages ?? []) items.push(item(message, owner));
+    const thread = await gmail.getThread(id, signal).catch((error) => {
+      if (error instanceof Error && error.message === 'GMAIL_404') return null;
+      throw error;
+    });
+    for (const message of thread?.messages ?? []) if (!message.automated) items.push(item(message, owner));
   }
-  const inbox = await gmail.listMessages('in:inbox newer_than:30d -from:me', 40);
+  const inbox = await gmail.listMessages('in:inbox newer_than:30d -from:me', 40, signal);
   for (const message of inbox) if (!threads.includes(message.threadId)) items.push(item(message, owner));
   return pair(owner, items.map((entry) => ({ ...entry, text: engine.redact(`live:${inboxId}`, entry.text),
     subject: engine.redact(`live:${inboxId}`, entry.subject) })));
@@ -56,7 +61,7 @@ function pair(owner: string, items: Item[]): Corpus {
     let answered = false;
     sorted.forEach((entry, index) => {
       if (!entry.sent) return;
-      const asked = sorted.slice(0, index).reverse().find((other) => !other.sent);
+      const asked = sorted.slice(0, index).reverse().find((other) => !other.sent && address(other.from) !== address(entry.from));
       if (!asked) return;
       answered = true;
       const words = clip(ownWords(entry.text), 700);
@@ -93,6 +98,7 @@ export function statsProfile(corpus: Corpus) {
     `- Greeting: ${top(pairs.map((entry) => firstLine(entry.reply).replace(/[,!.]$/, '').split(' ').slice(0, 1).join(' ')))}`,
     `- Sign-off: ${top(pairs.map((entry) => lastLines(entry.reply)))}`,
     ...(minutes.length ? [`- I usually reply within ${minutes[Math.floor(minutes.length / 2)] < 120 ? minutes[Math.floor(minutes.length / 2)] + ' minutes' : Math.round(minutes[Math.floor(minutes.length / 2)] / 60) + ' hours'}.`] : []), '',
+    '## Meeting & Scheduling Preferences', '- Add any recurring meeting windows you want agents to use.', '',
     '## Example replies', ...pairs.slice(0, 3).flatMap((entry) => [`**${entry.subject}**`, '', ...entry.reply.split('\n').map((line) => '> ' + line), '']),
   ].join('\n');
 }
@@ -105,6 +111,8 @@ export async function writeProfile(engine: InboxEngine, corpus: Corpus, signal?:
     'Write Markdown with exactly these sections:',
     '# How I handle my email', '## Mail I reply to (who and what kinds of requests)', '## Mail I usually leave unanswered',
     '## How I write (tone, greeting, sign-off, length, language, typical phrases)', '## How I answer common situations (one bullet per situation, with the usual answer)',
+    '## Meeting & Scheduling Preferences (only facts the person stated in their sent replies: preferred days and time windows, typical meeting durations, and timezone cues)',
+    'If there is no evidence for scheduling, say that no preferences were found. Do not infer availability from email timestamps or incoming requests.',
     '## Rules for my agents (short do/don\'t bullets, e.g. never commit to prices or dates I have not stated)',
     'Write in first person ("I reply…"). Be concrete; quote real greetings and sign-offs. No names of third parties beyond what helps. Under 3500 characters.',
     'Return JSON only: {"markdown": "<the markdown>"}', '',
@@ -122,4 +130,71 @@ export async function writeProfile(engine: InboxEngine, corpus: Corpus, signal?:
     }
   }
   return { markdown: statsProfile(corpus), by: 'stats' };
+}
+
+/** Runs bounded profile learning outside agent missions and commits only against the revision it read. */
+export class BehaviorLearner {
+  private readonly pending = new Map<string, Promise<void>>();
+  private readonly errors = new Map<string, string>();
+  private readonly controller = new AbortController();
+  private nextRefreshCheck = 0;
+
+  constructor(private readonly accounts: GoogleAccounts, private readonly inbox: InboxEngine, private readonly platform: PlatformService,
+    private readonly refreshDays = Number(process.env.SIFTVANE_BEHAVIOR_REFRESH_DAYS ?? 7)) {}
+
+  status(inboxId: string) {
+    return { building: this.pending.has(inboxId), build_error: this.errors.get(inboxId) ?? null };
+  }
+
+  queue(inboxId: string, rebuild = false) {
+    if (this.controller.signal.aborted || this.pending.has(inboxId)) return;
+    const profile = this.platform.behaviorProfile(inboxId);
+    if (!rebuild && profile.updated_at) return;
+    const owner = inboxId === 'sandbox' ? undefined : this.accounts.connection(inboxId)?.email?.trim();
+    if (inboxId !== 'sandbox' && !owner) throw new Error('OWNER_EMAIL_UNAVAILABLE');
+    this.inbox.guard();
+    this.errors.delete(inboxId);
+    const signal = this.controller.signal;
+    const task = Promise.resolve().then(async () => {
+      signal.throwIfAborted();
+      const corpus = inboxId === 'sandbox' ? sandboxCorpus(this.inbox) : await gmailCorpus(this.accounts, this.inbox, inboxId, owner!, signal);
+      const profileResult = await writeProfile(this.inbox, corpus, signal);
+      signal.throwIfAborted();
+      this.inbox.guard();
+      this.platform.setBehaviorProfile(inboxId, profileResult.markdown, {
+        by: profileResult.by, count: corpus.pairs.length, expectedRevision: profile.revision,
+      });
+    }).catch((error) => {
+      if (!signal.aborted) {
+        const code = error instanceof Error ? error.message : '';
+        this.errors.set(inboxId, /^[A-Z][A-Z0-9_]+$/.test(code) ? code : 'BEHAVIOR_BUILD_FAILED');
+      }
+    }).finally(() => this.pending.delete(inboxId));
+    this.pending.set(inboxId, task);
+  }
+
+  queueOnActivity(inboxId: string) {
+    if (inboxId === 'sandbox' || this.inbox.halted()) return;
+    try { this.queue(inboxId); }
+    catch (error) {
+      if (error instanceof Error) this.errors.set(inboxId, error.message);
+    }
+  }
+
+  refreshDue(at = Date.now()) {
+    if (!Number.isFinite(this.refreshDays) || this.refreshDays <= 0 || this.inbox.halted() || at < this.nextRefreshCheck) return;
+    this.nextRefreshCheck = at + 60 * 60_000;
+    for (const id of this.accounts.activeInboxIds()) {
+      const profile = this.platform.behaviorProfile(id);
+      if (!profile.updated_at || profile.built_by === 'user' || Date.parse(profile.updated_at) > at - this.refreshDays * 86_400_000) continue;
+      try { this.queue(id, true); }
+      catch (error) { if (error instanceof Error) this.errors.set(id, error.message); }
+      break;
+    }
+  }
+
+  async close() {
+    this.controller.abort();
+    await Promise.allSettled(this.pending.values());
+  }
 }

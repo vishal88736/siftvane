@@ -22,6 +22,10 @@ export class CompositeTarget implements InboxTarget {
     return this.base.calendar();
   }
 
+  calendarAvailability(start: string, end: string, signal?: AbortSignal) {
+    return this.base.calendarAvailability(start, end, signal);
+  }
+
   all(kind: ActionKind) {
     return this.base.all(kind);
   }

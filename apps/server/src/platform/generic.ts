@@ -39,10 +39,14 @@ export const genericStepSchema = z.discriminatedUnion('op', [
     content: template, from: from.optional() }).strict(),
   z.object({ id, op: z.literal('sheets.append'), from, title: text(100), tab: segment.default('Rows'), columns: z.array(text(40)).min(1).max(12),
     folder: folder.optional() }).strict(),
+  z.object({ id, op: z.literal('sheets.upsert'), from, title: text(100), tab: segment.default('Rows'), key_column: text(60),
+    columns: z.array(text(60)).min(1).max(12), folder: folder.optional() }).strict(),
   z.object({ id, op: z.literal('docs.write'), title: text(100), heading: text(120), content: template.optional(), from: from.optional(),
     folder: folder.optional(), mode: z.enum(['append', 'replace_section']).default('replace_section') }).strict(),
   z.object({ id, op: z.literal('calendar.reminders'), from, date_field: z.string().trim().min(1).max(40), title: text(120),
-    time_utc: z.string().regex(/^\d{2}:\d{2}$/).default('09:00') }).strict(),
+    time_utc: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default('09:00'),
+    time_local: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional() }).strict(),
+  z.object({ id, op: z.literal('calendar.schedule_meetings'), from }).strict(),
   z.object({ id, op: z.literal('mail.label'), from, label: z.string().regex(/^(?:SIFTVANE|CLAM)_[A-Z][A-Z0-9_]{1,30}$/) }).strict(),
   z.object({ id, op: z.literal('mail.draft_replies'), from, subject: text(150), body: template }).strict(),
   z.object({ id, op: z.literal('mail.send'), to: z.array(z.string().email().max(254)).min(1).max(5), subject: text(150), body: template,
@@ -62,8 +66,8 @@ export const genericProgramSchema = z.array(genericStepSchema).min(1).max(15).su
 
 export const opService: Record<GenericStep['op'], 'gmail' | 'calendar' | 'drive' | 'docs' | 'sheets' | 'photos' | 'system'> = {
   'mail.search': 'gmail', 'photos.extract': 'photos', filter: 'system', summarize: 'system', 'drive.folder': 'drive',
-  'drive.save_attachments': 'drive', 'drive.save_text': 'drive', 'sheets.append': 'sheets', 'docs.write': 'docs',
-  'calendar.reminders': 'calendar', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
+  'drive.save_attachments': 'drive', 'drive.save_text': 'drive', 'sheets.append': 'sheets', 'sheets.upsert': 'sheets', 'docs.write': 'docs',
+  'calendar.reminders': 'calendar', 'calendar.schedule_meetings': 'calendar', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
   extract: 'system', classify: 'system', 'drive.find': 'drive', 'drive.read': 'drive', 'sheets.read': 'sheets',
 };
 
@@ -75,9 +79,11 @@ export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number]
     case 'mail.label': return ['mail:read', 'mail:label'];
     case 'photos.extract': return ['photos:read'];
     case 'calendar.reminders': return ['calendar:propose'];
+    case 'calendar.schedule_meetings': return ['mail:read', 'mail:send', 'calendar:propose'];
     case 'drive.save_attachments': return ['mail:read', 'attachment:extract', 'workspace:write'];
     case 'drive.folder': case 'drive.save_text': case 'sheets.append': case 'docs.write': return ['workspace:write'];
     case 'drive.find': case 'drive.read': case 'sheets.read': return ['workspace:read'];
+    case 'sheets.upsert': return ['workspace:read', 'workspace:write'];
     case 'filter': case 'summarize': case 'extract': case 'classify': return [];
   }
 }
@@ -97,8 +103,10 @@ export function describeStep(step: GenericStep): string {
     case 'drive.save_attachments': return `Save screened attachments to ${step.folder.join(' / ')}`;
     case 'drive.save_text': return `Save ${step.name} to ${step.folder.join(' / ')}`;
     case 'sheets.append': return `Append rows to sheet "${step.title}" (${step.columns.join(', ')})`;
+    case 'sheets.upsert': return `Match and update rows in ${step.title} by ${step.key_column}`;
     case 'docs.write': return `Write "${step.heading}" in doc "${step.title}"`;
     case 'calendar.reminders': return `Add calendar reminders on each ${step.date_field}`;
+    case 'calendar.schedule_meetings': return 'Check the calendar, propose a free time by email, and queue confirmed meetings for approval';
     case 'mail.label': return `Label matching mail ${step.label}`;
     case 'mail.draft_replies': return 'Draft replies to each sender (Tier 2 approval)';
     case 'mail.send': return `Email ${step.to.join(', ')} (allowlist or Tier 2 approval)`;
@@ -119,9 +127,12 @@ export const opCatalogForPrompt = [
   'summarize {from, heading?, instructions?} -> a written summary usable as {{summary}} later',
   'ACTIONS',
   'sheets.append {from, title, tab?, columns[]} (columns are matched to row fields; missing values are extracted automatically)',
+  'sheets.upsert {from, title, tab?, key_column, columns[], folder?} (match each record by a stable key, update changed nonblank fields, and append new records)',
   'docs.write {title, heading, content? | from?, folder?, mode?: append|replace_section}',
   'drive.folder {path[]}', 'drive.save_attachments {from: a mail.search step, folder[]}', 'drive.save_text {folder[], name(.md|.txt|.csv), content, from?}',
-  'calendar.reminders {from, date_field, title, time_utc?}', 'mail.label {from, label: SIFTVANE_UPPER_SNAKE}',
+  'calendar.reminders {from, date_field, title, time_local?} (personal reminders in the calendar’s local time; a time in the date field takes priority)',
+  'calendar.schedule_meetings {from: a mail.search step} (arranges meetings requested by email, checks the connected calendar against the owner’s availability preferences, drafts an offer for approval, and queues an invitation after the sender confirms)',
+  'mail.label {from, label: SIFTVANE_UPPER_SNAKE}',
   'mail.draft_replies {from, subject, body} (drafts a reply to each row sender; in AI mode each reply is written for its email from the user\'s business profile, with body as guidance; always needs approval)',
   'mail.send {to[] (only addresses the user wrote), subject, body, from?} (sent once per distinct content; non-allowlisted recipients need approval)',
   'Templates may use {{field}} for row fields, {{count}}, {{date}}, {{rows}} (bulleted list), {{summary}} (latest summarize step).',
@@ -139,7 +150,9 @@ const allowedKeys: Record<GenericStep['op'], string[]> = {
   extract: ['from', 'fields', 'instructions'], classify: ['from', 'condition'], 'drive.find': ['query', 'kind', 'limit'], 'drive.read': ['from'],
   'sheets.read': ['title', 'from', 'tab', 'limit'], 'drive.folder': ['path'], 'drive.save_attachments': ['from', 'folder'],
   'drive.save_text': ['folder', 'name', 'content', 'from'], 'sheets.append': ['from', 'title', 'tab', 'columns', 'folder'],
-  'docs.write': ['title', 'heading', 'content', 'from', 'folder', 'mode'], 'calendar.reminders': ['from', 'date_field', 'title', 'time_utc'],
+  'sheets.upsert': ['from', 'title', 'tab', 'key_column', 'columns', 'folder'],
+  'docs.write': ['title', 'heading', 'content', 'from', 'folder', 'mode'], 'calendar.reminders': ['from', 'date_field', 'title', 'time_utc', 'time_local'],
+  'calendar.schedule_meetings': ['from'],
   'mail.label': ['from', 'label'], 'mail.draft_replies': ['from', 'subject', 'body'], 'mail.send': ['to', 'subject', 'body', 'from'],
 };
 const clamp = (value: unknown, min: number, max: number) => {
@@ -176,18 +189,14 @@ const asFolder = (value: unknown) => {
  * - grounding: sender filters and date windows the user never mentioned are dropped, outbound recipients must be
  *   addresses the user wrote, and placeholder labels are replaced. Steps that stay invalid are reported, not run.
  */
-/**
- * Side effects a plan may only include when the user's own words ask for them (planner and review alike): changing
- * labels in the mailbox and copying content into Drive. Creating Sheets and Docs is left to the model's judgement
- * (reversible outputs in the user's own Drive; reviews still cannot rewrite a sheet already written).
- */
-const grounding: Record<string, RegExp> = {
-  'drive.save_attachments': /\b(?:drive|folders?|save|saves|store|backup|back up|archive|attachments?|pdfs?|files?|download)\b/,
-  'drive.save_text': /\b(?:drive|folders?|save|saves|store|backup|back up|archive|files?|export|txt|csv|markdown)\b/,
-  'mail.label': /\b(?:label\w*|tag\w*|mark\w*|organi[sz]\w*|categori[sz]\w*|sort\w*|file them|move them)\b/,
-  'mail.draft_replies': /\b(?:repl\w*|respond\w*|answer\w*|drafts?|write back|get back|follow[- ]?up)\b/,
-  'calendar.reminders': /\b(?:remind\w*|calendar|schedul\w*|alert\w*|notify|notification|don'?t (?:let me )?(?:forget|miss)|before it|ahead of)\b/,
-};
+const sideEffects = new Set<GenericStep['op']>(['drive.folder', 'drive.save_attachments', 'drive.save_text',
+  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'mail.label', 'mail.draft_replies', 'mail.send']);
+
+export function isSideEffectStep(step: unknown) {
+  if (!step || typeof step !== 'object') return false;
+  const fields = step as Record<string, unknown>;
+  return sideEffects.has(opAliases[String(fields.op ?? fields.operation ?? '').toLowerCase()]);
+}
 
 export function repairProgram(raw: unknown[], instruction: string, knownIds: string[] = [], knownKinds: Record<string, RowKind> = {}) {
   const text = instruction.toLowerCase();
@@ -206,12 +215,17 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
   const aiFields = new Map<string, Set<string>>();
   // Steps dropped as ungrounded; later steps reading from them read from the dropped step's input instead.
   const skipped = new Map<string, string | undefined>();
-  const wantsPhotos = /\b(?:photos?|pictures?|pics?|images?|screenshots?|scans?|scanned|camera|google photos)\b/.test(text);
+  // Use phrasing only to distinguish an invitation from a personal reminder when upgrading an older operation.
+  const arrangesMeetings = /(?:^|[.;,]|\b(?:then|and)\b)\s*(?:please\s+)?(?:schedule|arrange|book|coordinate|set up)\b[^.!?]{0,85}\b(?:meetings?|appointments?|calls?)\b/i.test(instruction) &&
+    /\b(?:from (?:incoming )?emails?|sender|invite|invitation|someone|attendees?|with [\w@])\b/i.test(instruction) && !/\b(?:remind\w*|personal)\b/.test(text);
   raw.slice(0, 15).forEach((entry, index) => {
     if (!entry || typeof entry !== 'object') { issues.push(`step ${index + 1}: not an object`); return; }
     const source = entry as Record<string, unknown>;
-    const op = opAliases[String(source.op ?? source.operation ?? '').toLowerCase()];
+    let op = opAliases[String(source.op ?? source.operation ?? '').toLowerCase()];
     if (!op) { issues.push(`step ${index + 1}: unknown op "${String(source.op)}"`); return; }
+    const upgradeReminder = op === 'calendar.reminders' && arrangesMeetings &&
+      !raw.some((candidate) => candidate && typeof candidate === 'object' && 'op' in candidate && candidate.op === 'calendar.schedule_meetings');
+    if (upgradeReminder) op = 'calendar.schedule_meetings';
     const step: Record<string, unknown> = { op };
     for (const name of allowedKeys[op]) if (source[name] !== undefined && source[name] !== null && typeof source[name] !== 'boolean' ||
       (name === 'include_attachments' || name === 'exists') && typeof source[name] === 'boolean') step[name] = source[name];
@@ -220,6 +234,7 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     for (let suffix = 2; ids.has(id); suffix++) id = baseId.slice(0, 20) + '_' + suffix;
     step.id = id;
     if (typeof step.from === 'string') step.from = String(step.from).toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+    if (upgradeReminder) step.from = steps.findLast((entry) => entry.op === 'mail.search')?.id ?? step.from;
     if (op === 'mail.search') {
       if (typeof source.about !== 'string' || source.about.trim().length < 3) delete step.about;
       step.keywords = (Array.isArray(source.keywords) ? source.keywords : typeof source.keywords === 'string' ? [source.keywords] : [])
@@ -252,12 +267,12 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     }
     for (const name of ['folder', 'path']) if (step[name] !== undefined) step[name] = asFolder(step[name]);
     if (step.mode !== undefined) step.mode = modeAliases[String(step.mode).toLowerCase()] ?? 'replace_section';
-    if (op === 'sheets.append') {
+    if (op === 'sheets.append' || op === 'sheets.upsert') {
       if (typeof step.tab !== 'string') delete step.tab;
       step.columns = (Array.isArray(source.columns) ? source.columns : []).map((column) => String(column).trim().slice(0, 40)).filter(Boolean).slice(0, 12);
     }
     if (op === 'calendar.reminders') {
-      if (typeof step.time_utc !== 'string' || !/^\d{2}:\d{2}$/.test(step.time_utc)) delete step.time_utc;
+      if (typeof step.time_utc !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(step.time_utc)) delete step.time_utc;
       if (typeof step.date_field === 'string') step.date_field = step.date_field.toLowerCase().replace(/[^a-z0-9]+/g, '_');
     }
     if (op === 'filter' && typeof step.field === 'string') step.field = step.field.toLowerCase().replace(/[^a-z0-9]+/g, '_');
@@ -310,19 +325,9 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
       if (!(step.to as string[]).length) { issues.push(`step "${id}": mail.send needs a recipient the user wrote; removed`); return; }
     }
     if (typeof step.from === 'string' && skipped.has(step.from)) {
+      if (sideEffects.has(op)) { issues.push(`step "${id}": its input was rejected`); return; }
       const target = skipped.get(step.from);
       if (target) step.from = target; else delete step.from;
-    }
-    if (op === 'photos.extract' && !wantsPhotos) {
-      issues.push(`step "${id}": the user did not ask for photos; removed (use mail.search for emails)`);
-      skipped.set(id, [...kinds.keys()].pop());
-      return;
-    }
-    const want = grounding[op];
-    if (want && !want.test(text)) {
-      issues.push(`step "${id}" (${op}): the user did not ask for this; removed`);
-      skipped.set(id, typeof step.from === 'string' ? step.from : [...kinds.keys()].pop());
-      return;
     }
     if (op === 'filter' && typeof step.contains === 'string' && step.contains.includes('@') && !text.includes(step.contains.toLowerCase().trim())) {
       issues.push(`step "${id}": filter value "${step.contains}" is not in the user's request; removed (never invent addresses)`);
@@ -337,7 +342,7 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
       Object.assign(step, { op: 'classify', condition });
     }
     // Data-flow repair: attachment saving, labels, and replies need email rows, not photo or empty rows.
-    if (['drive.save_attachments', 'mail.label', 'mail.draft_replies'].includes(op) && kinds.get(String(step.from)) !== 'mail') {
+    if (['drive.save_attachments', 'mail.label', 'mail.draft_replies', 'calendar.schedule_meetings'].includes(op) && kinds.get(String(step.from)) !== 'mail') {
       const mail = [...kinds.entries()].reverse().find(([, kind]) => kind === 'mail')?.[0];
       if (!mail) { issues.push(`step "${id}" (${op}) needs email rows from a mail.search step`); return; }
       step.from = mail;

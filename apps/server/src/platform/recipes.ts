@@ -223,9 +223,9 @@ export function analyzeBindings(program: GenericStep[], triggerId: string, obser
         bindings.push({ step: step.id, arg: 'file', kind: 'constant', detail: `${step.folder.join(' / ')} / ${step.name}` });
         template(step.id, 'content', step.content);
         break;
-      case 'sheets.append':
+      case 'sheets.append': case 'sheets.upsert':
         bindings.push({ step: step.id, arg: 'sheet', kind: 'constant', detail: `"${step.title}" › ${step.tab}` });
-        for (const column of step.columns) {
+        for (const column of new Set(step.op === 'sheets.upsert' ? [step.key_column, ...step.columns] : step.columns)) {
           if (['source_id', 'message_id'].includes(key(column))) bindings.push({ step: step.id, arg: 'column', kind: 'request', field: 'message_id', name: key(column), detail: `${column} (email id)` });
           else bindings.push(reference(step.id, 'column', column));
         }
@@ -318,7 +318,7 @@ function previewActions(program: GenericStep[], triggerId: string, row: Row): { 
       case 'drive.find': case 'drive.read': case 'sheets.read': actions.push(describeStep(step)); break;
       case 'drive.save_attachments': actions.push(`Save ${Number(row.fields.attachments ?? 0)} attachment(s) to ${step.folder.join(' / ')}`); break;
       case 'drive.save_text': actions.push(`Write ${step.name}`); break;
-      case 'sheets.append': actions.push(`Row in "${step.title}": ${step.columns.filter((column) => !['source_id', 'message_id'].includes(key(column)))
+      case 'sheets.append': case 'sheets.upsert': actions.push(`Row in "${step.title}": ${step.columns.filter((column) => !['source_id', 'message_id'].includes(key(column)))
         .map((column) => `${column} = ${String(sanitizeCell(lookup(row, column) ?? '').value).slice(0, 40) || '—'}`).join(', ')}`); break;
       case 'docs.write': actions.push(`Update doc "${step.title}"`); break;
       case 'calendar.reminders': {
@@ -458,8 +458,8 @@ export class RecipeService {
       const program = agent.workflow_plan.params.program;
       const reason = agent.workflow_plan.template !== 'generic' || !program ? 'Only agents with a step-by-step plan can be taught as recipes.' :
         program[0]?.op !== 'mail.search' ? 'Recipes start from incoming email; this agent starts from photos or Drive files.' :
-        program.some((step) => step.op === 'extract' || step.op === 'classify' || step.op === 'mail.search' && step.about) ?
-          'This agent relies on AI reading (extract/classify); a recipe runs with zero model calls, so it cannot repeat that exactly.' :
+        program.some((step) => step.op === 'extract' || step.op === 'classify' || step.op === 'calendar.schedule_meetings' || step.op === 'mail.search' && step.about) ?
+          'This agent uses AI to read messages. Recipes run without AI.' :
         !agent.state.last_run_id ? 'Let the agent finish one run first.' :
         this.engine.store.run(agent.state.last_run_id)?.status !== 'COMPLETED' ? 'The last run did not complete; fix it before teaching.' : null;
       return { agent_id: agent.id, name: agent.name, ready: !reason, reason };

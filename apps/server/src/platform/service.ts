@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { AutonomyMode } from '@siftvane/shared';
 import type { DatabaseSync } from 'node:sqlite';
 import { connectedServices, sandboxMcpOwner } from '../auth/google.js';
 import type { InboxStore } from '../inbox/store.js';
@@ -27,6 +28,8 @@ export interface AgentState {
   running_run_id?: string | null;
   planning_calls?: PlannerCall[];
   interactive?: boolean;
+  consecutive_interruptions?: number;
+  mail_cursor?: Record<string, number>;
   picker_uri?: string | null;
   /** What the trigger search saw on the last run; recipes are learned and backtested against it. */
   observed?: { step: string; message_ids: string[]; fields: string[] };
@@ -43,6 +46,7 @@ export interface AgentRecord {
   workflow_plan: WorkflowPlan;
   schedule_mode: ScheduleMode;
   interval_seconds: number | null;
+  autonomy_mode: AutonomyMode;
   status: AgentStatus;
   run_count: number;
   last_run_at: string | null;
@@ -67,6 +71,8 @@ export interface LogEntry {
   policy_rule_id: string;
   verified: boolean;
   trace_step_hash: string | null;
+  thread_id: string | null;
+  message_id: string | null;
   created_at: string;
 }
 
@@ -77,7 +83,7 @@ export interface PlatformEvent {
 }
 
 const now = () => new Date().toISOString();
-type AgentPatch = Partial<Pick<AgentRecord, 'status' | 'next_run_at' | 'last_run_at' | 'run_count' | 'state'>>;
+type AgentPatch = Partial<Pick<AgentRecord, 'status' | 'next_run_at' | 'last_run_at' | 'run_count' | 'state' | 'autonomy_mode' | 'schedule_mode' | 'interval_seconds'>>;
 const clip = (value: string, max = 280) => value.length > max ? value.slice(0, max - 1) + '…' : value;
 
 function decodeAgent(row: Record<string, unknown>): AgentRecord {
@@ -99,6 +105,20 @@ export class PlatformService extends EventEmitter {
     for (const [name, type] of [['active_agent_id', 'TEXT'], ['default_inbox_id', "TEXT NOT NULL DEFAULT 'sandbox'"], ['created_at', 'TEXT'], ['last_seen_at', 'TEXT']]) {
       if (!columns.has(name)) users.exec(`ALTER TABLE users ADD COLUMN ${name} ${type}`);
     }
+    this.store.transaction(() => {
+      const logs = this.store.sqlite.prepare('PRAGMA table_info(agent_execution_logs)').all();
+      for (const column of ['thread_id', 'message_id']) {
+        if (!logs.some((field) => field.name === column)) this.store.sqlite.exec('ALTER TABLE agent_execution_logs ADD COLUMN ' + column + ' TEXT');
+      }
+      const profiles = this.store.sqlite.prepare('PRAGMA table_info(behavior_profiles)').all();
+      if (!profiles.some((column) => column.name === 'revision')) {
+        this.store.sqlite.exec('ALTER TABLE behavior_profiles ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
+      }
+      const columns = this.store.sqlite.prepare('PRAGMA table_info(user_agents)').all();
+      if (!columns.some((column) => column.name === 'autonomy_mode')) {
+        this.store.sqlite.exec("ALTER TABLE user_agents ADD COLUMN autonomy_mode TEXT NOT NULL DEFAULT 'approval' CHECK (autonomy_mode IN ('approval','autonomous_allowlist','autonomous_verified'))");
+      }
+    });
     this.ensureUser(sandboxMcpOwner);
   }
 
@@ -152,38 +172,41 @@ export class PlatformService extends EventEmitter {
   /** The user's behavior.md for a mailbox ('' when it has not been built yet). */
   behaviorProfile(inboxId: string) {
     const row = this.store.sqlite.prepare('SELECT * FROM behavior_profiles WHERE inbox_id=?').get(inboxId) as
-      { body: string; built_by: string; source_count: number; built_at: string | null; updated_at: string } | undefined;
+      { body: string; built_by: string; source_count: number; built_at: string | null; updated_at: string; revision: number } | undefined;
     return { inbox_id: inboxId, markdown: row?.body ?? '', built_by: row?.built_by ?? null, source_count: row?.source_count ?? 0,
-      built_at: row?.built_at ?? null, updated_at: row?.updated_at ?? null };
+      built_at: row?.built_at ?? null, updated_at: row?.updated_at ?? null, revision: row?.revision ?? 0 };
   }
 
   /** Saves a built profile (built set) or the user's own edit (built omitted; marked as theirs so a rebuild asks first). */
-  setBehaviorProfile(inboxId: string, markdown: string, built?: { by: 'ai' | 'stats'; count: number }) {
+  setBehaviorProfile(inboxId: string, markdown: string, built?: { by: 'ai' | 'stats'; count: number; expectedRevision?: number }) {
     const body = markdown.replace(/\r\n?/g, '\n').trim().slice(0, 12_000);
     const at = now();
     if (built) {
-      this.store.sqlite.prepare(`INSERT INTO behavior_profiles VALUES (?,?,?,?,?,?) ON CONFLICT(inbox_id) DO UPDATE SET body=excluded.body,
-        built_by=excluded.built_by, source_count=excluded.source_count, built_at=excluded.built_at, updated_at=excluded.updated_at`)
-        .run(inboxId, body, built.by, built.count, at, at);
+      this.store.sqlite.prepare(`INSERT INTO behavior_profiles (inbox_id,body,built_by,source_count,built_at,updated_at,revision)
+        VALUES (?,?,?,?,?,?,1) ON CONFLICT(inbox_id) DO UPDATE SET body=excluded.body, built_by=excluded.built_by,
+        source_count=excluded.source_count, built_at=excluded.built_at, updated_at=excluded.updated_at, revision=behavior_profiles.revision+1
+        WHERE behavior_profiles.revision=?`)
+        .run(inboxId, body, built.by, built.count, at, at, built.expectedRevision ?? this.behaviorProfile(inboxId).revision);
     } else {
-      this.store.sqlite.prepare(`INSERT INTO behavior_profiles VALUES (?,?,'user',0,NULL,?) ON CONFLICT(inbox_id) DO UPDATE SET body=excluded.body,
-        built_by='user', updated_at=excluded.updated_at`).run(inboxId, body, at);
+      this.store.sqlite.prepare(`INSERT INTO behavior_profiles (inbox_id,body,built_by,source_count,built_at,updated_at,revision)
+        VALUES (?,?,'user',0,NULL,?,1) ON CONFLICT(inbox_id) DO UPDATE SET body=excluded.body,
+        built_by='user', updated_at=excluded.updated_at, revision=behavior_profiles.revision+1`).run(inboxId, body, at);
     }
     return this.behaviorProfile(inboxId);
   }
 
   createAgent(input: {
     userId: string; inboxId: string; name: string; goal: string; sourceCli: SourceCli; services: Service[]; plan: WorkflowPlan;
-    scheduleMode: ScheduleMode; intervalSeconds: number | null; state?: Partial<AgentState>; startNow?: boolean;
+    scheduleMode: ScheduleMode; intervalSeconds: number | null; autonomyMode?: AutonomyMode; state?: Partial<AgentState>; startNow?: boolean;
   }): AgentRecord {
     const id = randomUUID();
     const at = now();
     this.ensureUser(input.userId, input.inboxId);
     this.store.sqlite.prepare(`INSERT INTO user_agents (id,user_id,inbox_id,name,goal_prompt,source_cli,allowed_services_json,workflow_plan_json,
-      schedule_mode,interval_seconds,status,run_count,last_run_at,next_run_at,state_json,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,'active',0,NULL,?,?,?,?)`).run(
+      schedule_mode,interval_seconds,autonomy_mode,status,run_count,last_run_at,next_run_at,state_json,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,'active',0,NULL,?,?,?,?)`).run(
       id, input.userId, input.inboxId, clip(input.name, 80), input.goal.slice(0, 4000), input.sourceCli, JSON.stringify(input.services),
-      JSON.stringify(input.plan), input.scheduleMode, input.intervalSeconds, input.startNow === false ? null : at,
+      JSON.stringify(input.plan), input.scheduleMode, input.intervalSeconds, input.autonomyMode ?? 'approval', input.startNow === false ? null : at,
       JSON.stringify({ phase: 'start', pending_approvals: [], ...input.state }), at, at);
     const agent = this.agent(id)!;
     this.publish({ type: 'agent.created', user_id: input.userId, data: agent });
@@ -213,8 +236,8 @@ export class PlatformService extends EventEmitter {
       const patch = change(current);
       if (!patch) return null;
       const next = { ...current, ...patch, updated_at: now() };
-      this.store.sqlite.prepare(`UPDATE user_agents SET status=?, next_run_at=?, last_run_at=?, run_count=?, state_json=?, updated_at=? WHERE id=?`)
-        .run(next.status, next.next_run_at, next.last_run_at, next.run_count, JSON.stringify(next.state), next.updated_at, id);
+      this.store.sqlite.prepare(`UPDATE user_agents SET status=?, next_run_at=?, last_run_at=?, run_count=?, state_json=?, updated_at=?, autonomy_mode=?, schedule_mode=?, interval_seconds=? WHERE id=?`)
+        .run(next.status, next.next_run_at, next.last_run_at, next.run_count, JSON.stringify(next.state), next.updated_at, next.autonomy_mode, next.schedule_mode, next.interval_seconds, id);
       return next;
     });
     if (updated) this.publish({ type: 'agent.updated', user_id: updated.user_id, data: updated });
@@ -267,11 +290,13 @@ export class PlatformService extends EventEmitter {
       { id: string; last_run_at: string; claimed_run: string | null; ledger_run: string | null; body: string | null }[];
     for (const row of rows) {
       const error = row.body ? JSON.parse(row.body).error as string | null : null;
-      const recovery = (current: AgentRecord): AgentPatch => ({
-        status: 'paused', next_run_at: null, state: {
-          ...current.state, last_error: error ?? 'AGENT_RUN_INTERRUPTED', last_run_id: row.ledger_run ?? row.claimed_run,
-        },
-      });
+      const recovery = (current: AgentRecord): AgentPatch => {
+        const consecutive_interruptions = (current.state.consecutive_interruptions ?? 0) + 1;
+        const retry = current.schedule_mode !== 'one_shot' && consecutive_interruptions < 3;
+        return { status: retry ? 'active' : 'paused', next_run_at: retry ? new Date(at + 30_000).toISOString() : null,
+          state: { ...current.state, consecutive_interruptions, running_run_id: null,
+            last_error: error ?? 'AGENT_RUN_INTERRUPTED', last_run_id: row.ledger_run ?? row.claimed_run } };
+      };
       if (row.claimed_run) this.finishAgentRun(row.id, row.claimed_run, recovery);
       else this.changeAgent(row.id, (current) => current.status === 'active' && !current.next_run_at &&
         !current.state.running_run_id && current.last_run_at === row.last_run_at ? recovery(current) : null);
@@ -346,26 +371,30 @@ export class PlatformService extends EventEmitter {
 
   log(input: {
     userId: string; agentId: string; runId: string | null; service: LogService; action: string; input: string; output: string;
-    verdict: PolicyVerdictLabel; ruleId: string; verified: boolean; artifactId?: string | null; traceStepHash?: string | null;
+    verdict: PolicyVerdictLabel; ruleId: string; verified: boolean; artifactId?: string | null; traceStepHash?: string | null; threadId?: string | null; messageId?: string | null;
   }): LogEntry {
     const entry: LogEntry = {
       id: randomUUID(), user_id: input.userId, agent_id: input.agentId, mission_run_id: input.runId, step_index: this.nextStepIndex(input.agentId),
       service: input.service, action_name: input.action, input_summary: clip(input.input), output_summary: clip(input.output, 700),
       artifact_id: input.artifactId ?? null, policy_verdict: input.verdict, policy_rule_id: input.ruleId, verified: input.verified,
-      trace_step_hash: input.traceStepHash ?? null, created_at: now(),
+      trace_step_hash: input.traceStepHash ?? null, created_at: now(), thread_id: input.threadId ?? null, message_id: input.messageId ?? null,
     };
-    this.store.sqlite.prepare('INSERT INTO agent_execution_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    this.store.sqlite.prepare(`INSERT INTO agent_execution_logs (id,user_id,agent_id,mission_run_id,step_index,service,action_name,input_summary,output_summary,
+      artifact_id,policy_verdict,policy_rule_id,verified,trace_step_hash,created_at,thread_id,message_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       entry.id, entry.user_id, entry.agent_id, entry.mission_run_id, entry.step_index, entry.service, entry.action_name,
       entry.input_summary, entry.output_summary, entry.artifact_id, entry.policy_verdict, entry.policy_rule_id,
-      Number(entry.verified), entry.trace_step_hash, entry.created_at);
+      Number(entry.verified), entry.trace_step_hash, entry.created_at, entry.thread_id, entry.message_id);
     this.publish({ type: 'log.appended', user_id: input.userId, data: entry });
     return entry;
   }
 
-  logs(userId: string, filter: { agentId?: string; service?: string; limit?: number } = {}): LogEntry[] {
+  logs(userId: string, filter: { agentId?: string; service?: string; inboxId?: string; limit?: number; beforeId?: string } = {}): LogEntry[] {
+    const { agentId = null, service = null, inboxId = null, beforeId = null } = filter;
     return (this.store.sqlite.prepare(`SELECT l.*, a.name AS agent_name FROM agent_execution_logs l JOIN user_agents a ON a.id=l.agent_id
-      WHERE l.user_id=? AND (? IS NULL OR l.agent_id=?) AND (? IS NULL OR l.service=?) ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`)
-      .all(userId, filter.agentId ?? null, filter.agentId ?? null, filter.service ?? null, filter.service ?? null, Math.min(filter.limit ?? 100, 500)) as
+      WHERE l.user_id=? AND (? IS NULL OR l.agent_id=?) AND (? IS NULL OR l.service=?) AND (? IS NULL OR a.inbox_id=?)
+        AND (? IS NULL OR l.rowid < (SELECT rowid FROM agent_execution_logs WHERE id=? AND user_id=?))
+      ORDER BY l.rowid DESC LIMIT ?`)
+      .all(userId, agentId, agentId, service, service, inboxId, inboxId, beforeId, beforeId, userId, Math.min(filter.limit ?? 100, 501)) as
       Array<Record<string, unknown>>).map((row) => ({ ...row, verified: Boolean(row.verified) }) as unknown as LogEntry);
   }
 
