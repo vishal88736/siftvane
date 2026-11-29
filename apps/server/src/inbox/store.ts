@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { inboxPolicySchema, type InboxPolicy } from '@siftvane/shared';
 import { livePolicy, sandboxDriveFiles, sandboxReplyHistory, sandboxEvents, sandboxHistory, sandboxMessages, sandboxPolicy } from '../sandbox/seed.js';
-import type { ActionKind, Attention, Claim, Mode, RunRecord, RunTrace, Snapshot, TraceStep } from './contracts.js';
+import type { ActionKind, ApprovalDecision, Attention, Claim, Mode, RunRecord, RunTrace, Snapshot, TraceStep } from './contracts.js';
 import { genesisHash } from './trace.js';
 import { handoffSchema } from '../handoffs/schema.js';
 import { platformSchema } from '../platform/schema.js';
@@ -43,6 +43,14 @@ CREATE INDEX IF NOT EXISTS inbox_actions_run ON inbox_actions(run_id, kind);
 CREATE TABLE IF NOT EXISTS inbox_approvals (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES inbox_runs(id), status TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inbox_approval_queue (
+  approval_id TEXT PRIMARY KEY REFERENCES inbox_approvals(id) ON DELETE CASCADE,
+  body TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS inbox_approval_queue_consume AFTER UPDATE OF status ON inbox_approvals
+WHEN NEW.status <> 'PENDING' BEGIN
+  DELETE FROM inbox_approval_queue WHERE approval_id=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS inbox_sandbox_messages (id TEXT PRIMARY KEY, scope TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox_entities (
   mode TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (mode, kind, id)
@@ -331,6 +339,22 @@ export class InboxStore {
   approval(id: string): Attention | null {
     const row = this.sqlite.prepare('SELECT body FROM inbox_approvals WHERE id=?').get(id);
     return row ? decode(row) : null;
+  }
+
+  isApprovalQueued(id: string) {
+    return Boolean(this.sqlite.prepare('SELECT 1 FROM inbox_approval_queue WHERE approval_id=?').get(id));
+  }
+
+  queueApproval(id: string, decision: ApprovalDecision) {
+    this.transaction(() => {
+      if (this.approval(id)?.status !== 'PENDING') throw new Error('APPROVAL_NOT_PENDING');
+      this.sqlite.prepare('INSERT OR IGNORE INTO inbox_approval_queue (approval_id, body) VALUES (?, ?)').run(id, JSON.stringify(decision));
+    });
+  }
+
+  nextQueuedApproval() {
+    const row = this.sqlite.prepare('SELECT approval_id, body FROM inbox_approval_queue ORDER BY rowid LIMIT 1').get();
+    return row ? { id: String(row.approval_id), decision: decode<ApprovalDecision>(row) } : null;
   }
 
   approvals(mode: Mode, runId?: string, filter: { limit?: number; beforeId?: string; priority?: string; pending?: boolean } = {}): Attention[] {

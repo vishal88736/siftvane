@@ -13,7 +13,7 @@ import { type HandoffService, handoffReceipt, type SignedHandoff } from '../hand
 
 export function comparable(value: Snapshot): Snapshot {
   if (!value) return null;
-  const { etag: _etag, ...rest } = value;
+  const { etag: _etag, meet_url: _meet, ...rest } = value;
   return rest;
 }
 
@@ -258,11 +258,13 @@ export class LiveTarget implements InboxTarget {
     });
   }
 
-  async dispatch(action: SafeAction, tier: Tier, before: Snapshot, id: string, signal: AbortSignal) {
+  async dispatch(action: SafeAction, tier: Tier, before: Snapshot, id: string, signal: AbortSignal, onCreated?: (id: string) => void) {
     this.guard();
     signal.throwIfAborted();
     if (action.kind === 'calendar') {
-      await this.google.write(action.target, before, action.after, signal, action.notifyCalendarGuests);
+      if (action.playbook === 'meeting_booking' && action.notifyCalendarGuests && !before && action.after) {
+        await this.google.inviteWithMeet(action.after as InboxCalendarEvent, signal, onCreated);
+      } else await this.google.write(action.target, before, action.after, signal, action.notifyCalendarGuests);
     } else if (action.kind === 'mail') {
       await this.changeLabels(action.target, before, action.after, signal);
     } else if (action.kind === 'send' || action.kind === 'draft') {
@@ -306,6 +308,7 @@ export class LiveTarget implements InboxTarget {
   async restore(claim: Claim, signal: AbortSignal) {
     const current = await this.read(claim, claim.providerId);
     if (!matches(current, claim.after)) throw new Error('TARGET_CHANGED_SINCE_RUN');
+    if (claim.kind === 'calendar' && claim.after?.meet_url && current?.meet_url !== claim.after.meet_url) throw new Error('TARGET_CHANGED_SINCE_RUN');
     if (claim.kind === 'calendar') await this.google.write(claim.target, current, claim.before, signal, claim.plan.notifyCalendarGuests);
     else if (claim.kind === 'mail') await this.changeLabels(claim.target, current, claim.before, signal);
     else if (claim.kind === 'draft' && claim.providerId) await this.request('/drafts/' + encodeURIComponent(claim.providerId), { method: 'DELETE', signal });

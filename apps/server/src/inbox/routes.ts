@@ -11,6 +11,7 @@ import type { KillSwitchService } from '../killswitch/service.js';
 import type { Mode, TraceStep } from './contracts.js';
 import type { InboxEngine } from './engine.js';
 import { stripHtml } from './reader.js';
+import { hasReplyContent } from './replyContent.js';
 import { capabilityCounts, threadReplay } from './replay.js';
 import { podScopes } from '../handoffs/service.js';
 import type { PlatformEvent, PlatformService } from '../platform/service.js';
@@ -51,7 +52,7 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       const value = error instanceof Error ? error.message : '';
       const message = /^[A-Z][A-Z0-9_]+$/.test(value) || value.startsWith('Policy changed') ? value : 'INBOX_OPERATION_FAILED';
       const code = message === 'INBOX_HALTED' ? 423 : ['OPERATOR_ACCESS_REQUIRED', 'SCOPE_UPGRADE_REQUIRED', 'MCP_SCOPE_REQUIRED', 'RECIPIENT_BLOCKLISTED'].includes(message) ? 403 : error instanceof ZodError || message === 'INVALID_BATCH_EDIT' ? 400 :
-        /NOT_AVAILABLE|NOT_PENDING|EXPIRED|REAUTH_REQUIRED|RUN_ALREADY_ACTIVE|NO_ROLLBACK|Policy changed/.test(message) ? 409 : 500;
+        /NOT_AVAILABLE|NOT_PENDING|EXPIRED|REAUTH_REQUIRED|RUN_ALREADY_ACTIVE|REPLY_CONTENT_REQUIRED|NO_ROLLBACK|Policy changed/.test(message) ? 409 : 500;
       reply.code(code).send({ error: error instanceof ZodError ? 'INVALID_INPUT' : message,
         ...(message === 'SCOPE_UPGRADE_REQUIRED' ? { action: 'Upgrade to Read + Actions in Connections.' } : {}),
         ...(error instanceof ZodError ? { issues: error.flatten() } : {}) });
@@ -161,6 +162,8 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       const entries = inbox.store.approvals(selectedMode(request), undefined,
         { priority, pending: status === 'pending', limit: limit + 1, beforeId: before_id });
       const approvals = entries.slice(0, limit).map((item) => ({ ...item,
+        queued: item.status === 'PENDING' && inbox.store.isApprovalQueued(item.approval_id),
+        needs_reply_content: item.proposed_action.playbook === 'agent_reply' && !hasReplyContent(item.proposed_action.after?.text),
         thread_id: item.proposed_action.threadId ?? null,
         message_id: item.proposed_action.threadId ? item.proposed_action.sourceId : null }));
       return { approvals, next_before_id: entries.length > limit ? approvals.at(-1)!.approval_id : null };
@@ -181,7 +184,7 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
         id: item.id, from: clean(item.from), subject: clean(item.subject), text: clean(item.text), received_at: item.receivedAt,
       })) };
     });
-    router.post('/api/inbox/approvals/:id', async (request) => {
+    router.post('/api/inbox/approvals/:id', async (request, reply) => {
       const { id } = z.object({ id: approvalId }).parse(request.params);
       const mailEdit = z.object({ subject: z.string().trim().min(1).max(180).regex(/^[^\r\n\0]+$/), text: z.string().trim().min(1).max(2000) }).strict();
       const fields = z.object({
@@ -194,7 +197,8 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
       const item = inbox.store.approval(id);
       if (item?.mode !== selectedMode(request)) throw new Error('APPROVAL_NOT_AVAILABLE');
       if (item.triggered_rule_id === 'AGENT_LOOP_PREVENTED') authorizePodOperator(request);
-      const handle = inbox.resolveApproval(id, fields.approve, fields.edit, fields.calendarEdit, fields.batchEdits, fields.delivery);
+      const { queued, handle } = inbox.requestApproval(id, fields);
+      if (queued) return reply.code(202).send({ queued, approval: inbox.store.approval(id), run: null });
       const run = handle ? await handle.done : null;
       return { approval: inbox.store.approval(id), run };
     });

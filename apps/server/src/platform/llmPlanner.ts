@@ -17,9 +17,10 @@ type RecordCall = (call: PlannerCall) => void;
 
 /** One JSON-mode completion from the configured provider. The model has no tools; it only returns data. */
 export async function callModel(config: AgentConfig, prompt: string, fetcher: typeof fetch = fetch, maxTokens = 2000,
-  options: { phase?: PlannerCall['phase']; record?: RecordCall; cancel?: AbortSignal } = {}): Promise<unknown> {
+  options: { phase?: PlannerCall['phase']; record?: RecordCall; cancel?: AbortSignal; ollamaSchema?: Record<string, unknown> } = {}): Promise<unknown> {
   if (config.mode !== 'llm' || config.provider === 'local') throw new PlannerFailure('PLANNER_LLM_DISABLED');
-  const timeout = AbortSignal.timeout(Math.min(config.timeoutMs || 45_000, 90_000));
+  const timeoutCap = config.provider === 'ollama' ? 300_000 : 90_000;
+  const timeout = AbortSignal.timeout(Math.min(config.timeoutMs || 45_000, timeoutCap));
   const signal = options.cancel ? AbortSignal.any([timeout, options.cancel]) : timeout;
   const started = performance.now();
   let wire: ProviderWire | undefined;
@@ -41,7 +42,7 @@ export async function callModel(config: AgentConfig, prompt: string, fetcher: ty
         messages: [{ role: 'user', content: prompt }] }, { 'x-api-key': config.key!, 'anthropic-version': '2023-06-01' });
       content = (wire.content ?? []).map((part) => part.text ?? '').join('');
     } else if (config.provider === 'ollama') {
-      wire = await post(config.endpoint!.replace(/\/$/, '') + '/api/generate', { model: config.model, stream: false, prompt, format: 'json',
+      wire = await post(config.endpoint!.replace(/\/$/, '') + '/api/generate', { model: config.model, stream: false, prompt, format: options.ollamaSchema ?? 'json',
         options: { temperature: 0.2, num_predict: maxTokens } });
       content = wire.response ?? '';
     } else {
@@ -85,9 +86,12 @@ const guidance = [
   '- The user\'s behavior file (learned from their own replies) says which mail they answer and how they write. "Reply to my emails',
   '  like I do" / "answer the mail I would answer" is: mail.search with about "emails I would normally reply to", then mail.draft_replies',
   '  (each reply is written in the user\'s style and still waits for their approval).',
-  '- When the owner asks you to arrange or book meetings from incoming email, use mail.search (about meeting requests and confirmations),',
-  '  then calendar.schedule_meetings directly from that search. Use continuous for ongoing requests so it can see confirmations.',
-  '  The step reads the behavior file and checks Google Calendar itself. Do not use reminders or a separate mail step for this workflow.',
+  '- When the owner asks to arrange or book meetings, use calendar.schedule_meetings on mail.search rows. It checks availability, sends',
+  '  offers, and queues Calendar invitations with Google Meet after confirmation. Use continuous for ongoing requests. Do not substitute reminders.',
+  '- If the user wants both scheduling and ordinary replies, pass the output of calendar.schedule_meetings to mail.draft_replies.',
+  '  The scheduling step removes meeting requests from those reply rows, so they do not receive duplicate or unchecked proposed times.',
+  '- For an explicit request to follow saved behavior, include scheduling only if the owner-written notes explicitly delegate appointment handling.',
+  '  Use the current request to decide which services are needed. Saved preferences do not authorize unrelated tasks or unrequested services.',
   'Grounding rules:',
   '- Only set from_contains or newer_than_days when the user named that sender or time range. Never guess the user\'s address.',
   '- mail.send.to may only contain addresses written in the request. Replies to senders use mail.draft_replies. Never email the user.',
@@ -105,7 +109,7 @@ const guidance = [
   ' {"id":"remind","op":"calendar.reminders","from":"dated","date_field":"deadline","title":"Deadline: {{subject}}"}]}',
 ].join('\n');
 
-export const planPrompt = (instruction: string, mode: 'sandbox' | 'live') => [
+export const planPrompt = (instruction: string, mode: 'sandbox' | 'live', ownerBehavior?: string) => [
   'You are the planner of Siftvane, an agent that works on the user\'s Gmail, Google Calendar, Drive, Docs, Sheets, and Photos.',
   'Think about what the user actually wants, which data you must read, and which outputs they expect. Then write a program.',
   'You have no tools and you never act directly: Siftvane executes your program step by step under a policy engine. Outbound email',
@@ -124,6 +128,8 @@ export const planPrompt = (instruction: string, mode: 'sandbox' | 'live') => [
   '',
   'User request (data):',
   JSON.stringify(instruction.slice(0, 4000)),
+  ...(ownerBehavior ? ['Owner-written behavior preferences (apply when relevant to the current request):',
+    JSON.stringify(ownerBehavior.slice(0, 2500))] : []),
 ].join('\n');
 
 const planOutput = z.object({
@@ -136,8 +142,10 @@ const planOutput = z.object({
 export type LlmPlan = { kind: 'program'; reasoning: string; name: string; scheduleMode: CompiledIntent['scheduleMode']; program: GenericStep[]; issues: string[] };
 
 /** The model reasons about the request and composes its own program from the operation catalog (no fixed workflows). */
-export async function llmPlan(config: AgentConfig, instruction: string, mode: 'sandbox' | 'live', fetcher?: typeof fetch, record?: RecordCall): Promise<LlmPlan> {
-  const raw = await callModel(config, planPrompt(instruction, mode), fetcher, 2000, { record });
+export async function llmPlan(config: AgentConfig, instruction: string, mode: 'sandbox' | 'live', fetcher?: typeof fetch, record?: RecordCall,
+  ownerBehavior?: string): Promise<LlmPlan> {
+  const prompt = planPrompt(instruction, mode, ownerBehavior);
+  const raw = await callModel(config, prompt, fetcher, 2000, { record });
   const parsed = planOutput.safeParse(raw);
   let steps: GenericStep[] = [];
   let issues: string[] = parsed.success && parsed.data.program ? [] : ['the answer must contain a "program" array of operations'];
@@ -147,7 +155,7 @@ export async function llmPlan(config: AgentConfig, instruction: string, mode: 's
   let writeIssues = attemptedWrite ? issues : [];
   if (issues.length) {
     // One correction round: the model sees exactly what was wrong and returns a fixed program.
-    const retry = planOutput.safeParse(await callModel(config, planPrompt(instruction, mode) + '\n\nYour previous answer was:\n' +
+    const retry = planOutput.safeParse(await callModel(config, prompt + '\n\nYour previous answer was:\n' +
       JSON.stringify(raw ?? null).slice(0, 6000) + '\nThese problems were found:\n- ' + issues.join('\n- ') +
       '\nReturn the complete corrected JSON.', fetcher, 2000, { phase: 'repair', record }).catch(() => null));
     if (retry.success && retry.data.program) {

@@ -7,7 +7,7 @@ import { inboxCalendarSchema, type HandoffInput, type InboxPolicy, type InboxSta
 import { HandoffService, type HandoffResult } from '../handoffs/service.js';
 import { caseForThread } from '../handoffs/cases.js';
 import type { ReaderMessage } from '../sandbox/seed.js';
-import type { ActionKind, Attention, Change, Claim, Decision, InboxTarget, MailSearch, McpCaller, Mode, RunRecord, SafeAction, Snapshot, Tier, TraceStep } from './contracts.js';
+import type { ActionKind, ApprovalDecision, Attention, Change, Claim, Decision, InboxTarget, MailSearch, McpCaller, Mode, RunRecord, SafeAction, Snapshot, Tier, TraceStep } from './contracts.js';
 import { addUsage, emptyUsage, resolveAgentConfig, type AgentConfig, type ModelUsage } from './agentConfig.js';
 import { evaluateSafeAction } from './policy.js';
 import { InboxStore } from './store.js';
@@ -18,11 +18,22 @@ import { WorkspaceRegistry } from '../workspace/registry.js';
 import { CompositeTarget } from '../workspace/target.js';
 import type { WorkspaceAdapter } from '../workspace/types.js';
 import { isCalendarFree } from '../calendar/scheduling.js';
+import { googleMeetUrl } from '../calendar/google.js';
+import { hasReplyContent } from './replyContent.js';
 
 const errorCode = (error: unknown) => {
   const message = error instanceof Error ? error.message : 'UNKNOWN_ERROR';
   return /^[A-Z][A-Z_0-9]{2,64}$/.test(message) ? message : 'UNEXPECTED_EXECUTION_ERROR';
 };
+
+const meetFor = (mode: Mode, action: SafeAction, actual: Snapshot) =>
+  mode !== 'sandbox' && action.kind === 'calendar' && action.playbook === 'meeting_booking'
+    ? googleMeetUrl(actual?.meet_url) : undefined;
+
+function verifiedAction(mode: Mode, action: SafeAction, actual: Snapshot, expected: Snapshot) {
+  return matches(actual, expected) && (mode === 'sandbox' || action.kind !== 'calendar' || action.playbook !== 'meeting_booking' ||
+    Boolean(meetFor(mode, action, actual) && (!expected?.meet_url || actual?.meet_url === expected.meet_url)));
+}
 
 interface EngineOptions {
   databasePath: string;
@@ -180,7 +191,8 @@ export class InboxEngine extends EventEmitter {
     return this.target(mode).calendarAvailability(start, end, signal);
   }
 
-  private requireSafePayload(mode: Mode, action: Pick<SafeAction, 'kind' | 'after'>) {
+  private requireSafePayload(mode: Mode, action: Pick<SafeAction, 'kind' | 'after' | 'playbook'>) {
+    if (action.playbook === 'agent_reply' && !hasReplyContent(action.after?.text)) throw new Error('REPLY_CONTENT_REQUIRED');
     if (mode === 'sandbox' || !this.config.live || !['send', 'draft', 'calendar'].includes(action.kind)) return;
     const input = canonicalJson(action.after);
     if (this.config.live.redact(mode, input) !== input) throw new Error('OUTBOUND_CONTENT_BLOCKED');
@@ -445,11 +457,12 @@ export class InboxEngine extends EventEmitter {
     if (verified && (action.meetingOffer || action.notifyCalendarGuests)) {
       const claim = this.store.latestClaim(actionId(action, run.mode));
       const delivered = claim?.runId === run.id ? action : claim?.plan ?? action;
+      const meet_url = meetFor(run.mode, delivered, claim?.after ?? null);
       const sentAt = claim && this.store.run(claim.runId)?.startedAt || run.startedAt;
       const proposed_action = delivered.meetingOffer ? { ...delivered, meetingOffer: { ...delivered.meetingOffer, sentAt } } : delivered;
       this.store.addApproval({ approval_id: `approval_${actionId(action, run.mode).slice(0, 24)}_v${run.policyVersion}`,
         run_id: run.id, mode: run.mode, priority: 'medium', expires_at: run.startedAt, triggered_rule_id: verdict.ruleId,
-        reason: verdict.reason, proposed_action, editable_payload: null, status: 'APPROVED' });
+        reason: verdict.reason, proposed_action, editable_payload: null, status: 'APPROVED', meet_url });
     }
     return { ...verdict, policyStep, checkStep, outcome, verified };
   }
@@ -676,9 +689,11 @@ export class InboxEngine extends EventEmitter {
       } else {
         const current = await target.read(action, existing.providerId ?? id);
         this.checkout(session);
-        if (matches(current, existing.after)) {
+        if (verifiedAction(run.mode, action, current, existing.after)) {
           existing.status = 'VERIFIED';
           existing.creationPending = false;
+          const meet = meetFor(run.mode, action, current);
+          if (meet) existing.after = { ...existing.after, meet_url: meet };
           existing.traceId = this.emitStep(session, 'CHECK', { action_id: id, outcome: 'RECONCILED', actual: current }).id;
           this.store.updateAction(existing);
         } else {
@@ -695,7 +710,7 @@ export class InboxEngine extends EventEmitter {
       if (tier === 2) throw new Error('TARGET_CHANGED_SINCE_PLAN');
       return;
     }
-    if (matches(before, expected)) {
+    if (verifiedAction(run.mode, action, before, expected)) {
       this.emitStep(session, 'CHECK', { action: action.kind, target: action.target, outcome: 'ALREADY_CURRENT' });
       return;
     }
@@ -732,7 +747,9 @@ export class InboxEngine extends EventEmitter {
       await this.charge(session);
       const result = await target.read(action, entry.providerId);
       this.checkout(session);
-      if (!matches(result, expected)) throw new Error('POST_CONDITION_FAILED');
+      if (!verifiedAction(run.mode, action, result, expected)) throw new Error('POST_CONDITION_FAILED');
+      const meet = meetFor(run.mode, action, result);
+      if (meet) entry.after = { ...entry.after, meet_url: meet };
       entry.status = 'VERIFIED';
       entry.creationPending = false;
       entry.traceId = this.emitStep(session, 'CHECK', { action_id: entry.id, outcome: 'VERIFIED', actual: result, thread_id: action.threadId,
@@ -747,6 +764,58 @@ export class InboxEngine extends EventEmitter {
       this.emitStep(session, 'CHECK', { action_id: entry.id, outcome: 'REVIEW_REQUIRED', reason: errorCode(error) });
       throw error;
     }
+  }
+
+  requestApproval(id: string, decision: ApprovalDecision) {
+    if (decision.approve && this.store.isApprovalQueued(id)) return { queued: true };
+    try {
+      return { queued: false, handle: this.applyApprovalDecision(id, decision) };
+    } catch (error) {
+      if (!decision.approve || errorCode(error) !== 'RUN_ALREADY_ACTIVE') throw error;
+      this.store.queueApproval(id, decision);
+      this.emit('state', { approval: id });
+      return { queued: true };
+    }
+  }
+
+  private applyApprovalDecision(id: string, decision: ApprovalDecision) {
+    return this.resolveApproval(id, decision.approve, decision.edit, decision.calendarEdit, decision.batchEdits, decision.delivery);
+  }
+
+  replacePendingReply(previous: Attention, text: string) {
+    this.guard();
+    return this.store.transaction(() => {
+      const row = this.store.approval(previous.approval_id);
+      if (!row || row.status !== 'PENDING' || row.proposed_action.playbook !== 'agent_reply' ||
+        row.proposed_action.version !== previous.proposed_action.version || this.store.isApprovalQueued(previous.approval_id) ||
+        Date.parse(row.expires_at) <= Date.now()) throw new Error('APPROVAL_NOT_PENDING');
+      const after = { ...row.proposed_action.after, text };
+      const action = { ...row.proposed_action, after, version: sha256(canonicalJson(after)) };
+      const verdict = evaluateSafeAction(action, this.store.policy(row.mode).policy);
+      if (verdict.decision === 'BLOCKED') throw new Error(verdict.ruleId);
+      this.requireSafePayload(row.mode, action);
+      this.store.updateApproval({ ...row, proposed_action: action, editable_payload: after });
+    });
+  }
+
+  /** Give operator approvals the next available write lease when a background run finishes. */
+  startQueuedApproval() {
+    if (this.active.size || this.closing || this.halted()) return false;
+    const queued = this.store.nextQueuedApproval();
+    if (!queued) return false;
+    const fail = (error: unknown) => {
+      const row = this.store.approval(queued.id);
+      if (row?.status === 'PENDING') this.store.updateApproval({ ...row, status: 'FAILED', reconciliation: errorCode(error) });
+      this.emit('state', { approval: queued.id });
+    };
+    try {
+      const handle = this.applyApprovalDecision(queued.id, queued.decision);
+      void handle?.done.catch(fail);
+    } catch (error) {
+      if (['RUN_ALREADY_ACTIVE', 'INBOX_HALTED'].includes(errorCode(error))) return true;
+      fail(error);
+    }
+    return true;
   }
 
   resolveApproval(id: string, approved: boolean, edit?: { subject: string; text: string }, calendarEdit?: { start: string; end: string },
@@ -821,10 +890,14 @@ export class InboxEngine extends EventEmitter {
           const meetingOffer = { ...action.meetingOffer, sentAt: session.run.startedAt };
           this.store.updateApproval({ ...row, status: 'APPROVED', proposed_action: { ...action, meetingOffer } });
         } else {
-          this.store.updateApproval({ ...row, status: 'APPROVED' });
+          const claim = this.store.latestClaim(actionId(action, row.mode));
+          const meet_url = meetFor(row.mode, action, claim?.after ?? null);
+          this.store.updateApproval({ ...row, status: 'APPROVED', meet_url, execution_run_ids: [session.run.id] });
         }
       } catch (error) {
-        this.store.updateApproval({ ...row, status: 'FAILED' });
+        const stagedBooking = action.playbook === 'meeting_booking' && this.store.actions(session.run.id).some((claim) => Boolean(claim.providerId));
+        this.store.updateApproval({ ...row, status: stagedBooking ? 'REVIEW_REQUIRED' : 'FAILED', reconciliation: errorCode(error),
+          execution_run_ids: [session.run.id] });
         throw error;
       }
     });
@@ -947,16 +1020,20 @@ export class InboxEngine extends EventEmitter {
         const expected = current.batch_actions?.length ?? 1;
         let delivered = 0;
         let untouched = 0;
+        let meet_url: string | undefined;
         for (const claim of claims) {
-          if (claim.status === 'VERIFIED') { delivered++; continue; }
+          if (claim.status === 'VERIFIED') { delivered++; meet_url ??= meetFor(row.mode, claim.plan, claim.after); continue; }
           try {
             await this.charge(session);
             const target = this.target(row.mode);
             const actual = await target.read(claim, claim.providerId ?? (claim.kind === 'send' ? claim.id : undefined));
             this.checkout(session);
-            if (matches(actual, claim.after)) {
+            if (verifiedAction(row.mode, claim.plan, actual, claim.after)) {
               const step = this.emitStep(session, 'CHECK', { approval_id: row.approval_id, action_id: claim.id, outcome: 'RECONCILED' });
-              this.store.updateAction({ ...claim, status: 'VERIFIED', traceId: step.id, creationPending: false });
+              const meet = meetFor(row.mode, claim.plan, actual);
+              meet_url ??= meet;
+              this.store.updateAction({ ...claim, after: meet ? { ...claim.after, meet_url: meet } : claim.after,
+                status: 'VERIFIED', traceId: step.id, creationPending: false });
               delivered++;
             } else if (['calendar', 'mail', 'workspace'].includes(claim.kind) && !claim.creationPending && matches(actual, claim.before)) {
               this.store.updateAction({ ...claim, status: 'RETRYABLE' });
@@ -973,7 +1050,7 @@ export class InboxEngine extends EventEmitter {
         const action = current.proposed_action;
         const proposed_action = status === 'APPROVED' && action.meetingOffer && sentAt
           ? { ...action, meetingOffer: { ...action.meetingOffer, sentAt } } : action;
-        this.store.updateApproval({ ...current, status, reconciliation, proposed_action });
+        this.store.updateApproval({ ...current, status, reconciliation, proposed_action, meet_url });
         this.emitStep(session, 'CHECK', { approval_id: row.approval_id, outcome: status, reconciliation });
       });
     } catch (error) {
@@ -999,7 +1076,7 @@ export class InboxEngine extends EventEmitter {
         try { this.recoverInterrupted(); }
         finally { this.store.releaseLease(this.leaseOwner); }
       }
-      void this.recoverStaleApproval();
+      if (!this.startQueuedApproval()) void this.recoverStaleApproval();
     }, 1000);
     this.scheduler.unref();
   }

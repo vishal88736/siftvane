@@ -106,7 +106,7 @@ export function describeStep(step: GenericStep): string {
     case 'sheets.upsert': return `Match and update rows in ${step.title} by ${step.key_column}`;
     case 'docs.write': return `Write "${step.heading}" in doc "${step.title}"`;
     case 'calendar.reminders': return `Add calendar reminders on each ${step.date_field}`;
-    case 'calendar.schedule_meetings': return 'Check the calendar, propose a free time by email, and queue confirmed meetings for approval';
+    case 'calendar.schedule_meetings': return 'Check availability, propose free times, and queue confirmed Google Meet invitations';
     case 'mail.label': return `Label matching mail ${step.label}`;
     case 'mail.draft_replies': return 'Draft replies to each sender (Tier 2 approval)';
     case 'mail.send': return `Email ${step.to.join(', ')} (allowlist or Tier 2 approval)`;
@@ -131,7 +131,7 @@ export const opCatalogForPrompt = [
   'docs.write {title, heading, content? | from?, folder?, mode?: append|replace_section}',
   'drive.folder {path[]}', 'drive.save_attachments {from: a mail.search step, folder[]}', 'drive.save_text {folder[], name(.md|.txt|.csv), content, from?}',
   'calendar.reminders {from, date_field, title, time_local?} (personal reminders in the calendar’s local time; a time in the date field takes priority)',
-  'calendar.schedule_meetings {from: a mail.search step} (arranges meetings requested by email, checks the connected calendar against the owner’s availability preferences, drafts an offer for approval, and queues an invitation after the sender confirms)',
+  'calendar.schedule_meetings {from: email rows} (checks availability, drafts offers, and queues Calendar invitations with Google Meet after confirmation; returns only the non-meeting emails for later mail.draft_replies)',
   'mail.label {from, label: SIFTVANE_UPPER_SNAKE}',
   'mail.draft_replies {from, subject, body} (drafts a reply to each row sender; in AI mode each reply is written for its email from the user\'s business profile, with body as guidance; always needs approval)',
   'mail.send {to[] (only addresses the user wrote), subject, body, from?} (sent once per distinct content; non-allowlisted recipients need approval)',

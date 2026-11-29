@@ -49,7 +49,7 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
       const message = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'PLATFORM_OPERATION_FAILED';
       const code = message === 'PLANNER_ACTION_DROPPED' ? 422 : error instanceof ZodError ? 400 : message === 'INBOX_HALTED' ? 423 : /^AI_(?:MODEL_UNAVAILABLE|PLAN_UNUSABLE|PROVIDER_REQUIRED)$/.test(message) ? 503 :
         /NOT_AVAILABLE/.test(message) ? 404 : message === 'OWNER_EMAIL_UNAVAILABLE' ? 409 :
-        /AI_KEY_REQUIRED|AI_KEY_STORAGE_UNAVAILABLE|SIGN_IN_REQUIRED|ALREADY|INVALID|NOT_ALLOWED|NOT_READY|NOT_WAITING|NOT_ESCALATED|DUPLICATE|UNKNOWN_FIELD|SANDBOX_ONLY|AGENT_(?:RUN_STOPPING|STATUS_CHANGED)/.test(message) ? 409 : 500;
+        /AI_KEY_REQUIRED|AI_KEY_STORAGE_UNAVAILABLE|SIGN_IN_REQUIRED|ALREADY|INVALID|NOT_ALLOWED|NOT_READY|NOT_WAITING|NOT_PENDING|NOT_ESCALATED|DUPLICATE|UNKNOWN_FIELD|SANDBOX_ONLY|AGENT_(?:RUN_STOPPING|STATUS_CHANGED)/.test(message) ? 409 : 500;
       reply.code(code).send({ error: error instanceof ZodError ? 'INVALID_INPUT' : message,
         ...(error instanceof PlannerFailure && error.issues ? { issues: error.issues } : {}) });
     });
@@ -131,8 +131,16 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
       const { autonomy_mode } = z.object({ autonomy_mode: z.enum(autonomyModes) }).strict().parse(request.body);
       inbox.guard();
       const agent = platform.ownedAgent(userId, id);
-      if (agent.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
-      return platform.updateAgent(agent.id, { autonomy_mode });
+      if (agent.status === 'archived') throw new Error('AGENT_NOT_AVAILABLE');
+      if (autonomy_mode !== 'approval' && agent.source_cli !== 'web' &&
+        agent.workflow_plan.params.program?.some((step) => step.op === 'mail.draft_replies') &&
+        !agent.workflow_plan.params.mcp_scopes?.includes('mail:send')) throw new Error('MCP_SCOPE_REQUIRED');
+      const updated = platform.updateAgentIfStatus(agent.id, agent.status, (current) => {
+        if (current.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
+        return { autonomy_mode };
+      });
+      if (!updated) throw new Error('AGENT_STATUS_CHANGED');
+      return updated;
     });
     router.post('/api/inbox/platform/agents/:id/:action', async (request) => {
       const who = viewer(request, accounts, config);
@@ -144,6 +152,12 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
       }
       if (action === 'cancel') return missions.stopAgent(agent, true);
       return missions.resumeAgent(agent);
+    });
+    router.post('/api/inbox/platform/approvals/:id/regenerate', async (request) => {
+      const { id } = z.object({ id: z.string().regex(/^approval_[a-f0-9]{24}_v\d+$/) }).parse(request.params);
+      const who = viewer(request, accounts, config);
+      const handle = missions.regenerateReply(who.userId, who.inboxId, id);
+      return { run: await handle.done };
     });
     router.get('/api/inbox/platform/switches', async (request) => ({ switches: platform.switches(viewer(request, accounts, config).userId) }));
     router.get('/api/inbox/platform/logs', async (request) => {

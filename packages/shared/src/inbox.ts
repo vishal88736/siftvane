@@ -29,5 +29,6 @@ export const inboxCalendarSchema = z.object({
   guests: z.array(z.string()),
   flexible: z.boolean().default(false),
   etag: z.string().optional(),
+  meet_url: z.string().optional(),
 });
 export type InboxCalendarEvent = z.infer<typeof inboxCalendarSchema>;

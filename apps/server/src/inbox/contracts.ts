@@ -143,6 +143,14 @@ export interface InboxTarget {
   restore(claim: Claim, signal: AbortSignal): Promise<void>;
 }
 
+export interface ApprovalDecision {
+  approve: boolean;
+  edit?: { subject: string; text: string };
+  calendarEdit?: { start: string; end: string };
+  batchEdits?: { subject: string; text: string }[];
+  delivery?: 'draft' | 'send';
+}
+
 export interface Attention {
   approval_id: string;
   run_id: string;
@@ -156,6 +164,7 @@ export interface Attention {
   execution_run_ids?: string[];
   execution_started_at?: string;
   reconciliation?: string;
+  meet_url?: string;
   status: 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'FAILED' | 'REVIEW_REQUIRED';
   mode: Mode;
 }

@@ -8,6 +8,7 @@ import { ProgramExecutor } from './programExecutor.js';
 import type { AgentRecord, AgentState, PlatformService, ScheduleMode, Service, SourceCli } from './service.js';
 import { RecipeService } from './recipes.js';
 import { namespace, WorkspaceOps } from './workspaceOps.js';
+import { address } from '../inbox/reader.js';
 
 const errorCode = (error: unknown) => {
   const message = error instanceof Error ? error.message : '';
@@ -92,7 +93,7 @@ export class MissionRunner {
         else this.checkApprovals(agent);
       }
       this.recipes.checkApprovals();
-      if (this.engine.busy()) return;
+      if (this.engine.busy() || this.engine.startQueuedApproval()) return;
       const [due] = this.platform.dueAgents();
       if (due) await this.exclusive(() => this.runAgent(due.id));
       else await this.recipes.runDue();
@@ -114,7 +115,9 @@ export class MissionRunner {
     if (this.engine.agent.mode !== 'llm') throw new Error('AI_PROVIDER_REQUIRED');
     let planned: Awaited<ReturnType<typeof llmPlan>>;
     try {
-      planned = await llmPlan(this.engine.agent, instruction, inboxId === 'sandbox' ? 'sandbox' : 'live', undefined, (call) => calls.push(call));
+      const behavior = this.platform.behaviorProfile(inboxId);
+      planned = await llmPlan(this.engine.agent, instruction, inboxId === 'sandbox' ? 'sandbox' : 'live', undefined, (call) => calls.push(call),
+        behavior.built_by === 'user' ? behavior.markdown : undefined);
     } catch (error) {
       if (error instanceof PlannerFailure && error.message === 'PLANNER_ACTION_DROPPED') throw error;
       throw new Error(/^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
@@ -371,6 +374,33 @@ export class MissionRunner {
             return { ...this.afterRun(agent), state };
     });
     return run;
+  }
+
+  regenerateReply(userId: string, inboxId: string, id: string) {
+    const row = this.engine.store.approval(id);
+    const mode = modeFor(inboxId);
+    if (!row || row.mode !== mode || row.proposed_action.playbook !== 'agent_reply') throw new Error('APPROVAL_NOT_AVAILABLE');
+    if (row.status !== 'PENDING' || this.engine.store.isApprovalQueued(id) || Date.parse(row.expires_at) <= Date.now()) {
+      throw new Error('APPROVAL_NOT_PENDING');
+    }
+    const origin = this.engine.store.run(row.run_id);
+    if (!origin?.trigger.startsWith('agent:')) throw new Error('REPLY_SOURCE_UNAVAILABLE');
+    const agent = this.platform.ownedAgent(userId, origin.trigger.slice('agent:'.length));
+    if (agent.inbox_id !== inboxId) throw new Error('APPROVAL_NOT_AVAILABLE');
+    if (this.engine.agent.mode !== 'llm') throw new Error('AI_PROVIDER_REQUIRED');
+    const action = row.proposed_action;
+    if (!action.threadId) throw new Error('REPLY_SOURCE_UNAVAILABLE');
+    return this.engine.mission('regenerate_reply:' + id, mode, async (context) => {
+      await context.charge();
+      const thread = await this.engine.readMessages(mode, { threadId: action.threadId, keywords: [], limit: 50 }, context.signal);
+      const message = thread.find((item) => item.id === action.sourceId && address(item.from) === action.effectiveContact);
+      if (!message) throw new Error('REPLY_SOURCE_UNAVAILABLE');
+      const ops = new WorkspaceOps(context, this.engine.workspace(mode), this.platform, { userId, agentId: agent.id, inboxId }, this.engine.stagingRoot());
+      const text = await new ProgramExecutor(this.engine, this.platform, agent, context, ops).regenerateReply(message);
+      context.checkout();
+      this.engine.replacePendingReply(row, text);
+      context.record('CHECK', { action: 'regenerate_reply', approval_id: id, thread_id: action.threadId, outcome: 'VERIFIED' });
+    });
   }
 
   private execute(agent: AgentRecord, context: MissionContext, ops: WorkspaceOps) {

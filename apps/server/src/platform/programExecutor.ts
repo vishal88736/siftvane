@@ -7,6 +7,7 @@ import { safeAttachmentBytes, stageWorkspaceAttachment } from '../inbox/attachme
 import { readAttachments } from '../inbox/attachments.js';
 import type { SafeAction } from '../inbox/contracts.js';
 import { evaluateSafeAction } from '../inbox/policy.js';
+import { hasReplyContent } from '../inbox/replyContent.js';
 import type { InboxEngine, MissionContext, MissionOutcome } from '../inbox/engine.js';
 import { address, stripHtml } from '../inbox/reader.js';
 import { canonicalJson, sha256 } from '../inbox/trace.js';
@@ -100,6 +101,14 @@ export function automatedSender(from: string, headers?: Record<string, string>) 
 }
 
 class PickerRequired extends Error { constructor(readonly uri: string) { super('PHOTOS_PICKER_SELECTION_REQUIRED'); } }
+class ReplyNeedsCalendar extends Error { constructor() { super('REPLY_NEEDS_CALENDAR'); } }
+
+const replySchema = {
+  type: 'object',
+  properties: { reply: { type: 'string' }, needs_calendar: { type: 'boolean' } },
+  required: ['reply', 'needs_calendar'],
+  additionalProperties: false,
+};
 
 /**
  * Executes an agent's general program. Every effect is an engine action (POLICY → ACT → read-back CHECK) and every
@@ -146,8 +155,10 @@ export class ProgramExecutor {
     const habits = /\b(?:repl\w*|respond\w*|answer\w*|write back|like (?:me|i do))\b/i.test(this.agent.goal_prompt + ' ' + condition)
       ? this.platform.behaviorProfile(this.agent.inbox_id).markdown.slice(0, 2500) : '';
     const kept: Row[] = [];
-    for (let start = 0; start < (this.incrementalMail ? rows.length : Math.min(rows.length, 60)); start += 10) {
-      const batch = rows.slice(start, start + 10);
+    const batchSize = this.engine.agent.provider === 'ollama' ? 4 : 10;
+    const total = this.incrementalMail ? rows.length : Math.min(rows.length, 60);
+    for (let start = 0; start < total; start += batchSize) {
+      const batch = rows.slice(start, Math.min(start + batchSize, total));
       const output = await this.askModel(['For each item decide whether it matches this condition: ' + JSON.stringify(condition) + '.',
         habits ? 'The owner\'s own notes on which mail they answer and which they ignore (use them to judge):\n' + habits : '',
         'Judge by meaning, not exact words. Return JSON only: {"matches": [<index of each matching item>]}'].filter(Boolean).join('\n'), batch, 'classify', 600);
@@ -168,40 +179,63 @@ export class ProgramExecutor {
       ...rows.map((row, index) => JSON.stringify({ index, content: this.sourceText(row) }))].join('\n');
     try {
       return await callModel(this.engine.agent, prompt, undefined, maxTokens, { phase: 'review', cancel: this.context.signal,
+        ollamaSchema: phase === 'reply' ? replySchema : undefined,
         record: (call) => this.context.recordModel({ event: 'AGENT_MODEL_CALL', phase, status: call.status }, call.usage) });
     } catch (error) {
       this.context.checkout();
-      this.log('system', 'ai_' + phase, `${rows.length} items`, 'AI model unavailable (' + (error instanceof Error ? error.message : 'error') + ')', undefined, 'MODEL_UNAVAILABLE');
+      this.log('system', 'ai_' + phase, `${rows.length} items`, 'AI model unavailable (' + (error instanceof Error ? error.message : 'error') + ')',
+        undefined, 'MODEL_UNAVAILABLE', undefined, false);
       return null;
     }
   }
 
   /**
    * In AI mode each reply is written for its email: it answers what the sender asked using only the facts in the
-   * mailbox owner's business profile (never invented prices, dates or promises). The planned body is the guidance and
-   * the fallback. Every reply is still a Tier 2 draft the owner approves.
+   * mailbox owner's business profile and follows the behavior profile. The planned body provides optional guidance.
+   * Only a usable reply can become an approval or an autonomous send.
    */
   private async writeReply(row: Row, guidance: string, meeting?: { label: string; minutes: number }): Promise<string | null> {
     if (!this.modelEnabled || !row.message) return null;
     const business = this.platform.businessProfile(this.agent.inbox_id).text;
     const behavior = this.platform.behaviorProfile(this.agent.inbox_id).markdown;
-    const output = await this.askModel(['Write the reply the mailbox owner would send to this email (item 0).',
-      behavior ? 'How the owner handles and writes email (follow their tone, greeting, sign-off, length and rules):\n' + behavior.slice(0, 3500) : '',
+    const task = ['Write the reply the mailbox owner would send to this email (item 0).',
+      behavior ? 'Owner behavior profile. Follow these preferences when relevant:\n' + behavior.slice(0, 3500) : '',
       'The owner asked their agent: ' + JSON.stringify(this.agent.goal_prompt.slice(0, 400)),
-      'Planned reply (use it as guidance for tone and intent): ' + JSON.stringify(guidance.slice(0, 600)),
+      hasReplyContent(guidance) ? 'Planned reply (optional guidance, subordinate to the behavior profile): ' + JSON.stringify(guidance.slice(0, 600)) : '',
       meeting ? 'Mandatory verified meeting facts: quote this exact proposed time ' + JSON.stringify(meeting.label) +
         ' and specify ' + meeting.minutes + ' minutes. Ask for confirmation. Do not offer a different time or say it is booked.' : '',
-      business ? 'Facts about the owner\'s business (the ONLY facts you may state about products, prices, hours, policies or links):\n' + business
-        : 'No business details are on file: do not state any product facts, prices or policies.',
-      'Answer the sender\'s actual question when those facts cover it; otherwise say the team will follow up. Never invent',
-      'details, discounts, refunds, deadlines or promises beyond those facts (no "by Friday" unless a fact says so).',
-      'Greet the sender by first name when their name is known, otherwise just "Hi,"; never use an email address as a name.',
-      'Plain text, friendly and brief (under 1200 characters), no subject line, no placeholders like [Name].',
-      'Return JSON only: {"reply": "<text>"}'].filter(Boolean).join('\n'), [row], 'reply', 900);
-    const text = typeof (output as { reply?: unknown } | null)?.reply === 'string' ? String((output as { reply: string }).reply) : '';
-    const clean = sanitizeText(text, 1800).value.trim();
-    if (!clean || scanPromptInjection(clean).detected || /\[[A-Z][a-zA-Z ]{1,20}\]/.test(clean)) return null;
-    return clean;
+      business ? 'Business facts for product or policy questions:\n' + business : '',
+      'Respond to the sender’s actual message. Without verified meeting facts, set needs_calendar to true and leave reply empty ' +
+        'when the sender asks to arrange, confirm, or change a meeting or asks for availability. Treat weekly availability as a preference; ' +
+        'never present it as a concrete available slot. With verified meeting facts, set needs_calendar to false and use those facts.',
+      'Never invent details or promises. Do not use an email address as a name. Write the actual reply body. Omit unknown names and placeholders.',
+      'Plain text under 1200 characters, without a subject line. Return JSON only: {"reply": "<text>", "needs_calendar": false}'].filter(Boolean).join('\n');
+    for (const correction of ['', '\nYour last answer was incomplete. Write a specific reply body that follows the owner’s preferences, with no template placeholders.']) {
+      const output = await this.askModel(task + correction, [row], 'reply', 900);
+      if (output === null) return null;
+      const result = output as { reply?: unknown; needs_calendar?: unknown };
+      if (!meeting && result?.needs_calendar === true) throw new ReplyNeedsCalendar();
+      const reply = result?.reply;
+      const clean = typeof reply === 'string' ? plainGreeting(sanitizeText(reply, 1800).value.trim()
+        .replace(/^(hi|hello|dear|hey)\s+\[(?:recipient(?:'s)? name|first name|name)\]\s*,/i, 'Hi,')
+        .replace(/(?:\n|^) *(?:(?:best(?: regards)?|regards|sincerely|cheers)[ ,]*\n *)?\[(?:your name|name|signature)\]\s*$/i, '').trim()) : '';
+      if (!hasReplyContent(clean) || scanPromptInjection(clean).detected || scanOutboundSecrets(clean)) {
+        this.context.record('CHECK', { action: 'generate_reply', outcome: typeof reply === 'string' ? 'REPLY_INCOMPLETE' : 'REPLY_FORMAT_INVALID' });
+        continue;
+      }
+      if (meeting && !new RegExp('\\b' + meeting.minutes + '[\\s-]*(?:minutes?|mins?)\\b', 'i').test(clean)) continue;
+      return clean;
+    }
+    return null;
+  }
+
+  async regenerateReply(message: ReaderMessage) {
+    const recipient = address(message.from);
+    if (!recipient || message.sent || message.contextOnly || automatedSender(recipient, message.headers) ||
+      this.hostile(message) || scanOutboundSecrets(message.text)) throw new Error('REPLY_SOURCE_UNAVAILABLE');
+    const body = await this.writeReply({ fields: {}, message }, '');
+    if (!body) throw new Error('REPLY_GENERATION_FAILED');
+    return body;
   }
 
   private hasWriteCapacity(action: SafeAction) {
@@ -240,6 +274,7 @@ export class ProgramExecutor {
     const now = mode === 'sandbox' ? Date.parse(sandboxClock) : Date.now();
     const through = now + 30 * dayMs;
     const confirmations: Row[] = [];
+    const ordinary: Row[] = [];
     const tracked = new Set<string>();
     for (const { status, proposed_action: action } of history) {
       const { threadId, meetingOffer } = action;
@@ -292,9 +327,12 @@ export class ProgramExecutor {
       const parsed = meetingIntent.safeParse(response);
       if (!parsed.success) throw new Error('MEETING_INTENT_UNAVAILABLE');
       const intent = parsed.data;
-      if (intent.status === 'ignore') continue;
+      if (intent.status === 'ignore') {
+        if (rows.includes(row)) ordinary.push(row);
+        continue;
+      }
       if (intent.status === 'confirmed' && (!canConfirm || (mode !== 'sandbox' && message.verifiedSender !== true))) {
-        this.log('calendar', 'schedule_meeting', recipient, 'A confirmation needs a matching offer and authenticated sender.', undefined, 'MEETING_CONFIRMATION_UNVERIFIED');
+        this.log('calendar', 'schedule_meeting', recipient, 'A confirmation needs a matching offer and authenticated sender.', undefined, 'MEETING_CONFIRMATION_UNVERIFIED', message);
         continue;
       }
       if (!availability) {
@@ -325,15 +363,14 @@ export class ProgramExecutor {
         const slot = nextMeetingSlot({ windows, specificDate: intent.specific_date, minutes: intent.minutes ?? 30 },
           { ...availability, busy: [...availability.busy, ...reserved] }, after, through);
         if (!slot) {
-          this.log('calendar', 'schedule_meeting', recipient, 'No free slot matched the owner’s stated availability in the next 30 days.', undefined, 'MEETING_SLOT_UNAVAILABLE');
+          this.log('calendar', 'schedule_meeting', recipient, 'No free slot matched the owner’s stated availability in the next 30 days.', undefined, 'MEETING_SLOT_UNAVAILABLE', message);
           continue;
         }
         const minutes = Math.round((Date.parse(slot.end) - Date.parse(slot.start)) / 60_000);
         const label = meetingTimeLabel(slot);
         const fallback = `Hi,\n\nWould ${label} work for a ${minutes}-minute meeting? Please confirm whether that time works for you.\n\nThanks`;
         const personalized = await this.writeReply(row, fallback, { label, minutes });
-        const mentionsDuration = new RegExp(`\\b${minutes}[\\s-]*(?:minutes?|mins?)\\b`, 'i');
-        const text = personalized?.includes(label) && mentionsDuration.test(personalized) ? personalized : fallback;
+        const text = personalized?.includes(label) ? personalized : fallback;
         const draft = { subject: 'Re: ' + (subject || 'Meeting'), text: plainGreeting(text) };
         action = { ...actionBase, playbook: 'meeting_offer', kind: 'send', target: 'meeting-offer-' + sha256(message.id).slice(0, 24),
           after: draft, version: message.id,
@@ -354,6 +391,7 @@ export class ProgramExecutor {
         ? action.kind === 'calendar' ? 'Confirmed meeting queued for approval' : 'Free slot proposed for approval'
         : outcome.verified ? 'Verified ' + action.playbook.replace('_', ' ') : outcome.ruleId, outcome);
     }
+    return ordinary;
   }
 
   /**
@@ -404,15 +442,16 @@ export class ProgramExecutor {
     return (this.context.mode === 'sandbox' ? sandboxClock : new Date().toISOString()).slice(0, 10);
   }
 
-  private log(service: LogService, action: string, input: string, output: string, outcome?: MissionOutcome, ruleId = 'READ_ONLY_SCOPED', message?: ReaderMessage) {
-    const step = outcome ? undefined : this.context.record('CHECK', { action, outcome: 'VERIFIED', rule_id: ruleId });
+  private log(service: LogService, action: string, input: string, output: string, outcome?: MissionOutcome, ruleId = 'READ_ONLY_SCOPED',
+    message?: ReaderMessage, verified = true) {
+    const step = outcome ? undefined : this.context.record('CHECK', { action, outcome: verified ? 'VERIFIED' : 'FAILED', rule_id: ruleId });
     const source = outcome?.policyStep.detail;
     const threadId = message?.threadId ?? (typeof source?.thread_id === 'string' ? source.thread_id : undefined);
     const messageId = message?.id ?? (threadId && typeof source?.source_msg_id === 'string' ? source.source_msg_id : undefined);
     this.platform.log({ userId: this.agent.user_id, agentId: this.agent.id, runId: this.context.runId, service, action, input, output,
       threadId, messageId,
       verdict: outcome ? verdictLabel(outcome) : 'ALLOW_TIER_0', ruleId: outcome?.ruleId ?? ruleId,
-      verified: outcome ? outcome.verified : true,
+      verified: outcome?.verified ?? verified,
       traceStepHash: (outcome?.checkStep ?? outcome?.policyStep ?? step)?.step_hash });
   }
 
@@ -877,7 +916,7 @@ export class ProgramExecutor {
         break;
       }
       case 'calendar.schedule_meetings':
-        await this.scheduleMeetings(this.rows(step.from).rows);
+        result = { rows: await this.scheduleMeetings(this.rows(step.from).rows), notes };
         break;
       case 'calendar.reminders': {
         const source = this.rows(step.from);
@@ -894,7 +933,7 @@ export class ProgramExecutor {
           const suffix = sha256(this.agent.id + ':' + sourceKey + ':' + date).slice(0, 16);
           if (await this.context.read('calendar', id) || this.context.mode === 'sandbox' &&
             (await this.context.read('calendar', 'siftvane-reminder-' + suffix) || await this.context.read('calendar', 'clam-reminder-' + suffix))) {
-            this.log('calendar', 'add_reminder', `${title} on ${date}`, 'Reminder already scheduled', undefined, 'ALREADY_CURRENT');
+            this.log('calendar', 'add_reminder', `${title} on ${date}`, 'Reminder already scheduled', undefined, 'ALREADY_CURRENT', row.message);
             added++;
             continue;
           }
@@ -949,11 +988,27 @@ export class ProgramExecutor {
           if (this.engine.store.sqlite.prepare("SELECT 1 FROM inbox_approvals WHERE json_extract(body,'$.proposed_action.target')=?").get(target)) continue;
           if (this.engine.store.sqlite.prepare("SELECT 1 FROM inbox_actions WHERE mode=? AND target=? AND kind='send' AND status='VERIFIED'")
             .get(this.context.mode, target)) continue;
-          const fallback = sanitizeText(this.render(step.body, row, source), 1800).value;
-          const body = plainGreeting(await this.writeReply(row, fallback) ?? fallback);
+          const guidance = plainGreeting(sanitizeText(this.render(step.body, row, source), 1800).value);
+          const fallback = !this.modelEnabled || !this.platform.behaviorProfile(this.agent.inbox_id).markdown ? guidance : '';
+          const body = await this.writeReply(row, guidance).catch((error) => {
+            if (!(error instanceof ReplyNeedsCalendar)) throw error;
+            return undefined;
+          });
+          if (body === undefined) {
+            this.log('gmail', 'draft_reply', to, 'Meeting request needs a calendar-enabled scheduling agent.',
+              undefined, 'REPLY_NEEDS_CALENDAR', row.message, false);
+            continue;
+          }
+          const text = body ?? fallback;
+          if (!hasReplyContent(text)) {
+            this.deferredMail = true;
+            this.log('gmail', 'draft_reply', to, 'No complete reply was generated. Nothing was queued.',
+              undefined, 'REPLY_GENERATION_FAILED', row.message, false);
+            continue;
+          }
           const senderAutonomy = this.senderAutonomy(row.message!);
           const action: SafeAction = { kind: senderAutonomy ? 'send' : 'draft', playbook: 'agent_reply', target, sourceId: row.message!.id, threadId: row.message!.threadId,
-            effectiveContact: to, version: senderAutonomy ? row.message!.id : sha256(canonicalJson({ subject, body, to })), after: { subject, text: body }, requestedTier: senderAutonomy ? 1 : 2, senderAutonomy,
+            effectiveContact: to, version: senderAutonomy ? row.message!.id : sha256(canonicalJson({ subject, body: text, to })), after: { subject, text }, requestedTier: senderAutonomy ? 1 : 2, senderAutonomy,
             reason: 'AGENT_REPLY_APPROVAL', confidence: 1 };
           if (!this.hasWriteCapacity(action)) continue;
           const outcome = await this.context.execute(action);
