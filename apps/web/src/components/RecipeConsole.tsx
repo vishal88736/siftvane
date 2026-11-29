@@ -134,7 +134,6 @@ function Questions({ recipe, busy, save }: { recipe: Recipe; busy: boolean; save
 function RulesEditor({ recipe, busy, save }: { recipe: Recipe; busy: boolean; save: (patch: { rules: Rule[]; computed: Computed[] }) => Promise<void> }) {
   const [rules, setRules] = useState<Rule[]>(recipe.rules);
   const [computed, setComputed] = useState<Computed[]>(recipe.computed);
-  useEffect(() => { setRules(recipe.rules); setComputed(recipe.computed); }, [recipe.id, recipe.version, recipe.rules, recipe.computed]);
   const fields = [...new Set([...recipe.observed_fields, ...computed.map((entry) => entry.name).filter(Boolean)])];
   const dirty = JSON.stringify({ rules, computed }) !== JSON.stringify({ rules: recipe.rules, computed: recipe.computed });
   const numeric = fields.find((field) => ['amount', 'total', 'price'].includes(field));
@@ -268,7 +267,8 @@ function RecipeDetail({ recipe, items, runs, busy, act, onTrace }: {
     </Section>
 
     <Questions recipe={recipe} busy={busy} save={(computed) => patch({ computed }, 'Answer saved. Run a backtest to check it.')} />
-    <RulesEditor recipe={recipe} busy={busy} save={(body) => patch(body, 'Rules saved. Run a backtest before the recipe runs again.')} />
+    <RulesEditor key={`${recipe.id}:${recipe.version}`} recipe={recipe} busy={busy}
+      save={(body) => patch(body, 'Rules saved. Run a backtest before the recipe runs again.')} />
 
     <Section title="Backtest" icon={<FlaskConical size={15} />} testId="recipe-backtest-results" action={recipe.backtest &&
       <Tag tone={recipe.backtest_current ? 'green' : 'amber'}>{recipe.backtest_current ? `${time(recipe.backtest.at)} · ${recipe.backtest.tokens} tokens` : 'Out of date'}</Tag>}>

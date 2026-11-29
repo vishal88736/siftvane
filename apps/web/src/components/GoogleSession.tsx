@@ -15,6 +15,7 @@ export type OperatorSession = {
   live_enabled: boolean;
   user: { id: string; email: string; name: string; picture: string | null } | null;
   active_inbox_id: string;
+  mcp_url: string;
   inboxes: ConnectedInbox[];
 };
 

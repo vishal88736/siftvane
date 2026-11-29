@@ -1,19 +1,11 @@
 'use client';
 
-import { ArrowRight, Bot, ListChecks, Pause, Play, Plug, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowRight, Bot, ListChecks, Pause, Play, Plug, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
-import type { AutonomyMode } from '@siftvane/shared';
-import { AgentAutonomy, nice, platform, serviceIcon, serviceLabel, type Agent, type PlatformData } from './AgentConsole';
+import { nice, platform, serviceIcon, serviceLabel, type Agent, type PlatformData } from './AgentConsole';
 import { Section } from './Section';
 import type { OperatorSession } from './GoogleSession';
-
-const ideas = [
-  'Reply to the emails I would normally answer, in my style',
-  'When a customer asks about my product, draft a reply',
-  'Every day, save invoice PDFs to Drive and log them in a Google Sheet',
-  'Schedule meetings from incoming email using my behavior file and Google Calendar',
-];
 
 const every = (agent: Agent) => {
   if (agent.schedule_mode === 'daily') return 'every day';
@@ -34,13 +26,10 @@ export function agentSentence(agent: Agent): [string, 'green' | 'amber' | 'red' 
   return [`Watching your mail ${every(agent)}` + tail, waiting ? 'amber' : 'green'];
 }
 
-/** Home: say what you want in plain words, see your agents, and what needs you. */
-export function HomeView({ data, session, waiting, aiReady, onError }: {
-  data: PlatformData; session: OperatorSession | null; waiting: number; aiReady: boolean; onError: (message: string) => void;
+/** Home shows the MCP connection and the current state of saved agents. */
+export function HomeView({ data, session, waiting, onError }: {
+  data: PlatformData; session: OperatorSession | null; waiting: number; onError: (message: string) => void;
 }) {
-  const [instruction, setInstruction] = useState('');
-  const [autonomy, setAutonomy] = useState<AutonomyMode>('approval');
-  const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState('');
   // Removed agents and the bookkeeping records of direct MCP tool calls are not agents the user made.
   const agents = data.agents.filter((agent) => agent.status !== 'archived' && agent.workflow_plan.template !== 'interactive');
@@ -48,12 +37,6 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
   const resting = agents.filter((agent) => !working.includes(agent));
   const needsGoogle = session?.google_enabled && session.live_enabled && (!session.user || !session.inboxes.length);
 
-  const create = async () => {
-    setCreating(true);
-    try { await platform('agents', 'POST', { instruction: instruction.trim(), autonomy_mode: autonomy }); setInstruction(''); await data.reload(); }
-    catch (failure) { onError(failure instanceof Error ? nice(failure.message) : 'The agent could not be created.'); }
-    finally { setCreating(false); }
-  };
   const control = async (agent: Agent, action: 'pause' | 'resume' | 'cancel') => {
     if (action === 'cancel' && !window.confirm(`Remove "${agent.name}"? It stops for good and its waiting approvals are declined.`)) return;
     setBusy(agent.id);
@@ -63,37 +46,18 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
   };
 
   return <div className="home">
-    {(needsGoogle || !aiReady) && <div className="home-setup">
-      {needsGoogle && <Link href="/settings" className="callout">
+    {needsGoogle && <div className="home-setup">
+      <Link href="/settings" className="callout">
         <span className="callout-icon"><Plug size={17} /></span>
         <span><strong>Connect your Google account</strong><small>So agents can work on your real Gmail, Calendar and Drive.</small></span>
         <ArrowRight size={16} />
-      </Link>}
-      {!aiReady && <Link href="/settings#ai" className="callout" data-tone="amber">
-        <span className="callout-icon"><Sparkles size={17} /></span>
-        <span><strong>Choose an AI provider</strong><small>Needed to turn plain language into agents.</small></span>
-        <ArrowRight size={16} />
-      </Link>}
+      </Link>
     </div>}
-
-    <form className="composer" onSubmit={(event) => { event.preventDefault(); void create(); }}>
-      <label htmlFor="home-instruction">What should your agent do?</label>
-      <p>Describe it the way you’d ask a colleague. Siftvane plans the steps and keeps the agent running.</p>
-      <div className="composer-field">
-        <textarea id="home-instruction" rows={3} maxLength={4000} value={instruction} disabled={creating}
-          placeholder="When someone asks about pricing, reply with our plans and offer a call"
-          onChange={(event) => setInstruction(event.target.value)}
-          onKeyDown={(event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && instruction.trim().length >= 4) void create(); }} />
-        <button type="submit" className="composer-send" disabled={creating || instruction.trim().length < 4}>
-          <Bot size={17} /> {creating ? 'Planning…' : 'Create agent'}</button>
-      </div>
-      <AgentAutonomy value={autonomy} onChange={setAutonomy} disabled={creating} />
-      <div className="composer-ideas" aria-label="Ideas to start from">
-        {ideas.map((idea) => <button key={idea} type="button" disabled={creating} onClick={() => setInstruction(idea)}>{idea}</button>)}
-      </div>
-      <small className="composer-note">{creating ? 'Planning your agent. With a local AI this can take up to a minute.'
-        : 'Replies and sends wait for your approval unless your rules allow them.'}</small>
-    </form>
+    <Link href="/settings#developer" className="callout">
+      <span className="callout-icon"><Bot size={17} /></span>
+      <span><strong>Connect your AI client</strong><small>Describe your task there. Your model can use Siftvane tools and create scheduled agents.</small></span>
+      <ArrowRight size={16} />
+    </Link>
 
     {waiting > 0 && <a href="#approvals" className="callout" data-tone="amber">
       <span className="callout-icon"><ListChecks size={17} /></span>
@@ -104,7 +68,7 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
     <Section icon={<Bot size={18} />} title="Your agents" className="home-agents"
       intro={agents.length ? `${working.length} running, ${resting.length} finished or paused.` : 'Agents you create appear here.'}
       actions={agents.length > 0 && <a className="inbox-button" href="#agents">Logs and files</a>}>
-      {!agents.length ? <p className="block-note">No agents yet. Describe one above to get started.</p> : <>
+      {!agents.length ? <p className="block-note">No agents yet.</p> : <>
         {working.length ? <AgentList list={working} /> : <p className="block-note">Nothing is running right now.</p>}
         {resting.length > 0 && <details className="home-resting">
           <summary>Finished or paused <span className="count-pill">{resting.length}</span></summary>

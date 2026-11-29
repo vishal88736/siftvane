@@ -91,7 +91,7 @@ export const time = (value: string | null | undefined) => value && !Number.isNaN
 const friendly: Record<string, string> = {
   AI_MODEL_UNAVAILABLE: 'The AI model could not be reached, so no agent was created. Start your model (for Ollama: run "ollama serve") or check the API key, then try again.',
   AI_PLAN_UNUSABLE: 'The AI model could not turn this request into a workable plan. Try rephrasing it, or use a larger model.',
-  AI_PROVIDER_REQUIRED: 'Choose an AI provider in Profile first. The AI plans every agent, so none can be made without one.',
+  AI_PROVIDER_REQUIRED: 'Use your connected MCP client to compose and submit an agent plan.',
   AGENT_PLAN_RETIRED: 'This agent was made with an older built-in workflow that no longer exists. Remove it and describe the job again.',
 };
 export const nice = (value: string) => friendly[value] ?? value.replace(/_/g, ' ').replace(/^./, (char) => char.toUpperCase());
@@ -316,7 +316,7 @@ export function AgentsView({ data, revision, inboxId, onTrace, onError }: {
                 <ImageIcon size={14} /> Select receipts in Google Photos</a>}
             {['awaiting_quotes', 'no_usable_quotes'].includes(agent.state.phase) && agent.state.notes?.[0] && <p>{agent.state.notes[0]}</p>}
             {agent.state.last_error && <p className="inbox-error">{googleErrorMessage(agent.state.last_error) ?? agent.state.last_error}</p>}
-            <details><summary>Plan · {agent.workflow_plan.planner === 'llm-planner' ? 'LLM-composed' : 'offline'} · {agent.workflow_plan.template} · {agent.workflow_plan.steps.length} steps</summary>
+            <details><summary>Plan · {agent.workflow_plan.planner === 'mcp-client' ? 'MCP client' : agent.workflow_plan.planner === 'llm-planner' ? 'LLM-composed' : 'interactive'} · {agent.workflow_plan.template} · {agent.workflow_plan.steps.length} steps</summary>
               {agent.workflow_plan.params?.reasoning && <p className="agent-reasoning">{agent.workflow_plan.params.reasoning}</p>}
               <ol className="agent-plan">{agent.workflow_plan.steps.map((step) => <li key={step.id}>
                 {serviceIcon(step.service, 13)} {step.label}{step.tier_hint === 2 && <Tag tone="amber">Tier 2</Tag>}</li>)}</ol>

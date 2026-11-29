@@ -523,7 +523,7 @@ export function InboxWorkspace() {
       {error && <div className="inbox-error" role="alert">{error}</div>}
       {notice && <div className="inbox-notice" role="status">{notice}</div>}
       {view === 'home' ? <HomeView data={platformData} session={session} waiting={data?.needs_attention.length ?? 0}
-          aiReady={!data || data.agent_mode === 'llm'} onError={reportError} /> :
+          onError={reportError} /> :
         !data ? <Empty><button className="inbox-button" onClick={() => void reload()}>Reload inbox state</button></Empty> :
         view === 'agents' ? <AgentsView data={platformData} revision={platformRevision} inboxId={inboxId} onError={reportError}
           onTrace={(id) => void inspect(id, true)} /> :
