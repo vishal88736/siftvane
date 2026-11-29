@@ -1,6 +1,7 @@
 name: siftvane-inbox
 services:
   api:
+    restart: unless-stopped
     image: siftvane-inbox:local
     pull_policy: build
     build: .
@@ -30,6 +31,7 @@ services:
       timeout: 3s
       retries: 12
   web:
+    restart: unless-stopped
     image: siftvane-inbox:local
     pull_policy: never
     command: [node, apps/web/node_modules/next/dist/bin/next, start, apps/web, -H, 0.0.0.0, -p, "3000"]

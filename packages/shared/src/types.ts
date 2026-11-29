@@ -32,6 +32,7 @@ export type PromptInjectionResult = z.infer<typeof PromptInjectionResultSchema>;
  * NEVER persisted to disk, SQLite, or audit logs.
  */
 export interface EphemeralEmail {
+  automated?: boolean;
   id: string;
   threadId: string;
   from: string;

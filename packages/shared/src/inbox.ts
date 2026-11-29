@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+export const autonomyModes = ['approval', 'autonomous_allowlist', 'autonomous_verified'] as const;
+export type AutonomyMode = (typeof autonomyModes)[number];
+
 export const inboxStages = ['TRIGGER', 'PLAN', 'POLICY', 'ACT', 'CHECK', 'REPORT'] as const;
 export type InboxStage = (typeof inboxStages)[number];
 

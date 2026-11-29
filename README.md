@@ -54,10 +54,12 @@ The AI composes each agent as a program of steps from this library, and Siftvane
 | --- | --- |
 | Read | `mail.search` (emails and their PDF or text attachments, by keywords or by meaning), `drive.find` + `drive.read` (your Drive files, Docs, PDFs), `sheets.read`, `photos.extract` (each photo's text, by OCR, for the AI to read) |
 | Understand (AI) | `extract` (any named fields, no fixed schema), `classify` (keep items matching a plain-language condition), `summarize`, `filter` |
-| Write | `drive.folder`, `drive.save_attachments`, `drive.save_text`, `sheets.append`, `docs.write`, `calendar.reminders`, `mail.label` |
+| Write | `drive.folder`, `drive.save_attachments`, `drive.save_text`, `sheets.append`, `sheets.upsert`, `docs.write`, `calendar.reminders`, `calendar.schedule_meetings`, `mail.label` |
 | Outbound | `mail.draft_replies` (each reply written for its email, in your style, from your business facts; always waits for approval), `mail.send` |
 
 After a run the AI reviews sanitized results and may add follow-up steps. Agents run once, continuously (every few minutes), daily or weekly, taken from your words ("every time I get…", "every morning…"). A watching agent keeps watching while its earlier replies wait for approval, and never handles the same email twice.
+
+For meeting requests, write your recurring availability in `behavior.md` and create an agent with a request such as “Schedule meetings from incoming email using my behavior file and Google Calendar.” The agent checks busy times on the connected calendar in its time zone and uses 30 minutes when the email and profile give no duration. Approve the proposed time to send it. After the sender confirms in the same thread, approve the calendar event to add it and invite the sender. Siftvane checks for conflicts again immediately before sending an offer or creating the event.
 
 Guards that no plan can get around:
 - a step the request didn't ask for (labels, Drive copies, drafts, reminders, photo access) is removed;
@@ -84,7 +86,7 @@ For Antigravity:
 agy mcp add --header "Authorization: Bearer YOUR_TOKEN" siftvane-mail http://localhost:4000/mcp
 ```
 
-Useful tools: `provision_and_run_agent` (make an agent from a sentence), `list_user_agents_and_logs`, `switch_active_agent`, `search_messages`, `get_thread`, `drive_find_files`, `drive_read_file`, `sheets_append_rows`, `docs_create_or_update`, `send_message` (policy-gated), `get_behavior_profile`, `get_business_profile` / `set_business_profile`, and the recipe tools. A token can never do more than its scopes, and an agent it creates can never exceed them either. For stdio clients, run `pnpm --silent siftvane-mcp` with `SIFTVANE_API_URL` and `SIFTVANE_MCP_TOKEN` set.
+Useful tools: `provision_and_run_agent` (make an agent from a sentence), `list_user_agents_and_logs`, `switch_active_agent`, `pause_agent`, `resume_agent`, `cancel_agent`, `update_agent_schedule`, `get_run_trace`, `search_messages`, `get_thread`, `drive_find_files`, `drive_read_file`, `sheets_append_rows`, `docs_create_or_update`, `send_message` (policy-gated), `get_behavior_profile`, `get_business_profile` / `set_business_profile`, and the recipe tools. A token can never do more than its scopes, and an agent it creates can never exceed them either. For stdio clients, run `pnpm --silent siftvane-mcp` with `SIFTVANE_API_URL` and `SIFTVANE_MCP_TOKEN` set.
 
 ## Agent Pods: agents handing work to each other
 
