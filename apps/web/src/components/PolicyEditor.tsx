@@ -10,7 +10,7 @@ type NumberKey = 'confidenceThreshold' | 'outboundBudget' | 'calendarBudget' | '
 const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const lists: Array<{ key: ListKey; title: string; help: string; placeholder: string }> = [
-  { key: 'allowlist', title: 'Trusted senders', help: 'Agents may reply to these people without asking you first.', placeholder: 'name@company.com' },
+  { key: 'allowlist', title: 'Trusted senders', help: 'These addresses may receive policy-allowed sends. Automatic replies and meetings also depend on the agent’s autonomy setting and sender verification.', placeholder: 'name@company.com' },
   { key: 'vips', title: 'VIPs', help: 'Mail from these people is always flagged as a priority.', placeholder: 'boss@company.com' },
   { key: 'contacts', title: 'Known contacts', help: 'People you know. Mail from strangers is treated with more care.', placeholder: 'friend@example.com' },
   { key: 'blocklist', title: 'Blocked senders', help: 'Agents never act on mail from these addresses.', placeholder: 'spam@example.com' },

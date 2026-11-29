@@ -5,16 +5,30 @@ import {
   Pause, Play, ScrollText, Shuffle, Sparkles, Trash2, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { autonomyModes, type AutonomyMode } from '@siftvane/shared';
 import { googleErrorMessage } from './GoogleSession';
 import { teachRecipe } from './RecipeConsole';
+import { AgentMailLink } from './AgentMailLink';
+import { CursorControls } from './CursorControls';
+import { pageQuery, useCursorPage } from './useCursorPage';
 
 export type AgentStatus = 'active' | 'input_required' | 'paused' | 'completed' | 'halted' | 'archived';
 export type Agent = {
   id: string; name: string; goal_prompt: string; source_cli: string; allowed_services: string[]; schedule_mode: string;
-  interval_seconds: number | null; status: AgentStatus; run_count: number; last_run_at: string | null; next_run_at: string | null;
+  interval_seconds: number | null; autonomy_mode: AutonomyMode; status: AgentStatus; run_count: number; last_run_at: string | null; next_run_at: string | null;
   created_at: string; state: { phase: string; pending_approvals: string[]; last_error?: string | null; picker_uri?: string | null; notes?: string[] };
   workflow_plan: { template: string; planner: string; params?: { reasoning?: string; program?: Array<{ op: string }> }; steps: Array<{ id: string; service: string; action: string; label: string; tier_hint: number }> };
 };
+const autonomyLabels: Record<AutonomyMode, string> = {
+  approval: 'Ask for approval',
+  autonomous_allowlist: 'Automate trusted senders',
+  autonomous_verified: 'Automate verified senders',
+};
+export function AgentAutonomy({ value, onChange, disabled }: { value: AutonomyMode; onChange: (mode: AutonomyMode) => void; disabled?: boolean }) {
+  return <label className="inline-field">Autonomy <select value={value} disabled={disabled} onChange={(event) => onChange(event.target.value as AutonomyMode)}>
+    {autonomyModes.map((mode) => <option key={mode} value={mode}>{autonomyLabels[mode]}</option>)}
+  </select></label>;
+}
 export type Profile = {
   id: string; email: string; display_name: string; avatar_url: string | null; active_agent_id: string | null; mode: 'sandbox' | 'live';
   services: string[]; signed_in: boolean; halted: boolean;
@@ -23,7 +37,7 @@ type Switch = { id: string; from_agent_name: string | null; to_agent_name: strin
 type LogEntry = {
   id: string; agent_id: string; agent_name: string; mission_run_id: string | null; step_index: number; service: string; action_name: string;
   input_summary: string; output_summary: string; artifact_id: string | null; policy_verdict: string; policy_rule_id: string;
-  verified: boolean; trace_step_hash: string | null; created_at: string;
+  verified: boolean; trace_step_hash: string | null; created_at: string; thread_id: string | null; message_id: string | null;
 };
 type Artifact = {
   id: string; agent_id: string | null; service: string; title: string; url: string | null; summary: string; updated_at: string;
@@ -64,7 +78,12 @@ export async function platform<T>(endpoint: string, method = 'GET', body?: unkno
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error ?? 'HTTP ' + response.status);
+  if (!response.ok) {
+    if (result.error === 'PLANNER_ACTION_DROPPED' && Array.isArray(result.issues)) {
+      throw new Error('The AI plan lost its requested action. ' + result.issues.join(' · '));
+    }
+    throw new Error(result.error ?? 'HTTP ' + response.status);
+  }
   return result as T;
 }
 export const time = (value: string | null | undefined) => value && !Number.isNaN(Date.parse(value))
@@ -219,25 +238,32 @@ function ArtifactPreview({ artifact, onClose }: { artifact: Artifact; onClose: (
   </div>;
 }
 
-export function AgentsView({ data, revision, onTrace, onError }: {
-  data: PlatformData; revision: number; onTrace: (runId: string) => void; onError: (message: string) => void;
+export function AgentsView({ data, revision, inboxId, onTrace, onError }: {
+  data: PlatformData; revision: number; inboxId: string; onTrace: (runId: string) => void; onError: (message: string) => void;
 }) {
   const { agents, activeId, switches } = data;
-  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [agentFilter, setAgentFilter] = useState('');
   const [serviceFilter, setServiceFilter] = useState('');
   const [instruction, setInstruction] = useState('');
+  const [autonomy, setAutonomy] = useState<AutonomyMode>('approval');
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<Artifact | null>(null);
+  const fetchLogs = useCallback(async (cursor?: string) => {
+    const query = pageQuery(cursor, { ...(agentFilter ? { agent_id: agentFilter } : {}), ...(serviceFilter ? { service: serviceFilter } : {}) });
+    const page = await platform<{ logs: LogEntry[]; next_before_id: string | null }>('logs?' + query);
+    return { items: page.logs, next_before_id: page.next_before_id };
+  }, [inboxId, agentFilter, serviceFilter]);
+  const logPage = useCursorPage(JSON.stringify([inboxId, agentFilter, serviceFilter]), revision, fetchLogs);
+  const logs = logPage.items;
   useEffect(() => {
     let live = true;
-    const query = new URLSearchParams({ limit: '150', ...(agentFilter ? { agent_id: agentFilter } : {}), ...(serviceFilter ? { service: serviceFilter } : {}) });
-    Promise.all([platform<{ logs: LogEntry[] }>('logs?' + query), platform<{ artifacts: Artifact[] }>('artifacts')])
-      .then(([log, list]) => { if (live) { setLogs(log.logs); setArtifacts(list.artifacts); } })
-      .catch((failure) => onError(failure instanceof Error ? nice(failure.message) : 'Could not load logs'));
+    platform<{ artifacts: Artifact[] }>('artifacts')
+      .then((list) => { if (live) setArtifacts(list.artifacts); })
+      .catch((failure) => { if (live) onError(failure instanceof Error ? nice(failure.message) : 'Could not load artifacts'); });
     return () => { live = false; };
-  }, [revision, agentFilter, serviceFilter, onError]);
+  }, [inboxId, revision, onError]);
+  const artifactsById = useMemo(() => new Map(artifacts.map((artifact) => [artifact.id, artifact])), [artifacts]);
   const names = useMemo(() => new Map(agents.map((agent) => [agent.id, agent.name])), [agents]);
   const control = async (endpoint: string, body?: unknown, work?: () => Promise<unknown>) => {
     setBusy(true);
@@ -252,11 +278,12 @@ export function AgentsView({ data, revision, onTrace, onError }: {
       <div className="inbox-panel-head"><h2><Sparkles size={18} />Create an agent</h2><Tag>Any CLI can do this with provision_and_run_agent</Tag></div>
       <form className="agent-create" onSubmit={(event) => {
         event.preventDefault();
-        void control('agents', { instruction }).then(() => setInstruction(''));
+        void control('agents', { instruction, autonomy_mode: autonomy }).then(() => setInstruction(''));
       }}>
         <label htmlFor="agent-instruction">Describe what the agent should do</label>
         <textarea id="agent-instruction" rows={2} value={instruction} maxLength={4000} onChange={(event) => setInstruction(event.target.value)}
           placeholder="Email these 4 vendors for quotes on 500 custom boxes, compare prices in a Sheet and Doc, and book the cheapest one." />
+        <AgentAutonomy value={autonomy} onChange={setAutonomy} disabled={busy} />
         <button type="submit" className="inbox-button" data-tone="primary" disabled={busy || instruction.trim().length < 4}><Bot size={16} /> Create &amp; switch</button>
       </form>
     </section>
@@ -294,6 +321,8 @@ export function AgentsView({ data, revision, onTrace, onError }: {
               <ol className="agent-plan">{agent.workflow_plan.steps.map((step) => <li key={step.id}>
                 {serviceIcon(step.service, 13)} {step.label}{step.tier_hint === 2 && <Tag tone="amber">Tier 2</Tag>}</li>)}</ol>
             </details>
+            <AgentAutonomy value={agent.autonomy_mode} disabled={busy || agent.status === 'archived'}
+              onChange={(mode) => void control('', undefined, () => platform(`agents/${agent.id}/autonomy`, 'PATCH', { autonomy_mode: mode }))} />
             <div className="inbox-actions">
               <button type="button" className="inbox-button" disabled={busy || agent.id === activeId}
                 onClick={() => void control(`agents/${agent.id}/switch`, { reason: 'Switch To from My Agents' })}><Shuffle size={14} /> Switch to</button>
@@ -303,6 +332,7 @@ export function AgentsView({ data, revision, onTrace, onError }: {
                   onClick={() => void control(`agents/${agent.id}/resume`)}><Play size={14} /> Resume</button>}
               {agent.workflow_plan.template === 'generic' && agent.workflow_plan.params?.program?.[0]?.op === 'mail.search' && agent.run_count > 0 &&
                 agent.state.last_error == null && agent.status !== 'archived' &&
+                !agent.workflow_plan.params.program.some((step) => step.op === 'calendar.schedule_meetings') &&
                 <button type="button" className="inbox-button" disabled={busy} data-testid="teach-from-agent"
                   title="Save how this agent did the job as a recipe that runs with no model call"
                   onClick={() => void control('', undefined, () => teachRecipe(agent.id))}><GraduationCap size={14} /> Teach as recipe</button>}
@@ -342,17 +372,23 @@ export function AgentsView({ data, revision, onTrace, onError }: {
           </div>
         </div>
         {!logs.length ? <div className="inbox-empty">Agent steps stream here as they happen.</div> : <div className="inbox-table-wrap"><table>
-          <thead><tr><th>Time · agent</th><th>Service</th><th>Action</th><th>Verdict</th><th>Verified</th><th>Trace</th></tr></thead>
-          <tbody>{logs.map((entry) => <tr key={entry.id} data-testid="log-row" data-service={entry.service}>
+          <thead><tr><th>Time · agent</th><th>Service</th><th>Action</th><th>Verdict</th><th>Verified</th><th>Context</th><th>Trace</th></tr></thead>
+          <tbody>{logs.map((entry) => {
+            const artifact = entry.artifact_id ? artifactsById.get(entry.artifact_id) : undefined;
+            return <tr key={entry.id} data-testid="log-row" data-service={entry.service}>
             <td className="agent-log-when">{time(entry.created_at)}<small>{entry.agent_name} · step {entry.step_index}</small></td>
             <td><span className="agent-chip">{serviceIcon(entry.service, 12)}{serviceLabel[entry.service] ?? entry.service}</span></td>
             <td><strong>{nice(entry.action_name)}</strong><small>{entry.input_summary}</small><small>→ {entry.output_summary}</small></td>
             <td><Tag tone={verdictTone[entry.policy_verdict]}>{entry.policy_verdict.replace(/_/g, ' ')}</Tag><small>{entry.policy_rule_id}</small></td>
             <td>{entry.verified ? <Tag tone="green">Verified</Tag> : <Tag tone="amber">Not verified</Tag>}</td>
+            <td><AgentMailLink mode={inboxId === 'sandbox' ? 'sandbox' : 'live'} threadId={entry.thread_id} messageId={entry.message_id} />
+              {artifact && (artifact.url ? <a href={artifact.url} target="_blank" rel="noopener noreferrer" className="inbox-text-link">{artifact.title}</a> :
+                <button type="button" className="inbox-text-link" onClick={() => setPreview(artifact)}>{artifact.title}</button>)}</td>
             <td>{entry.trace_step_hash && entry.mission_run_id ? <button type="button" className="inbox-text-link" onClick={() => onTrace(entry.mission_run_id!)}
               title={'SHA-256 ' + entry.trace_step_hash}><code>{entry.trace_step_hash.slice(0, 10)}</code></button> : <code>{entry.trace_step_hash?.slice(0, 10) ?? '—'}</code>}</td>
-          </tr>)}</tbody>
+          </tr>; })}</tbody>
         </table></div>}
+        <CursorControls {...logPage} />
       </section>
       <section className="inbox-panel">
         <div className="inbox-panel-head"><h2><History size={18} />Agent switch timeline</h2></div>

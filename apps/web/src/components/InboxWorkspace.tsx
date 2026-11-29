@@ -16,6 +16,9 @@ import { AgentSwitcherBar, AgentsView, usePlatformData } from './AgentConsole';
 import { RecipesView } from './RecipeConsole';
 import { PolicyEditor, policyChanges } from './PolicyEditor';
 import { HomeView } from './HomeView';
+import { AgentMailLink } from './AgentMailLink';
+import { CursorControls } from './CursorControls';
+import { pageQuery, useCursorPage } from './useCursorPage';
 
 // Home and Approvals are the everyday pages; the rest are operator tools under Advanced.
 const views = [
@@ -38,6 +41,7 @@ type Approval = {
   approval_id: string; priority: string; expires_at: string; status: string; triggered_rule_id: string; reason: string;
   proposed_action: { kind: string; playbook: string; target: string; effectiveContact?: string; after: Snapshot | null };
   editable_payload: Snapshot | null;
+  thread_id: string | null; message_id: string | null; reconciliation?: string;
   batch_actions?: Array<{ effectiveContact?: string; after: Snapshot | null }>;
 };
 type Change = {
@@ -80,7 +84,12 @@ const raw = (value: unknown) => value === null || value === undefined ? '—'
   : Array.isArray(value) ? value.join(', ') || '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 const display = (field: string, value: unknown) => (field === 'start' || field === 'end') && value ? when(value) : raw(value);
 const playbookName = (id: string) => label(id);
-const showError = (error: unknown) => error instanceof Error ? label(error.message) : 'Request failed';
+const showError = (error: unknown) => {
+  if (!(error instanceof Error)) return 'Request failed';
+  if (error.message === 'CALENDAR_COLLISION') return 'The time overlaps another calendar event. Choose a new time before sending an offer or invitation.';
+  if (error.message === 'MEETING_TIME_HAS_PASSED') return 'The proposed meeting time has passed.';
+  return label(error.message);
+};
 
 function Tag({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'green' | 'red' | 'amber' }) {
   return <span className="inbox-tag" data-tone={tone}>{children}</span>;
@@ -100,14 +109,15 @@ function Panel({ title, icon, children, action }: { title: string; icon: ReactNo
 /** Why something waits for the user, in plain words (the rule id stays available as a tooltip). */
 const approvalReasons: Record<string, string> = {
   AGENT_REPLY_APPROVAL: 'An agent wrote this reply. Read it, change anything, then approve to send it.',
+  MEETING_OFFER_APPROVAL: 'The agent found a free time. Approve to send the offer.',
   RECIPIENT_NOT_ALLOWLISTED: 'This person isn’t on your trusted list, so the email waits for you.',
   DUPLICATE_OR_SPOOFED_INVOICE: 'This invoice looks like a duplicate or came from an unverified sender.',
   AGENT_LOOP_PREVENTED: 'An agent kept replying in this thread, so it was stopped to prevent a loop.',
 };
 
-function ApprovalEditor({ item, busy, onResolve }: {
-  item: Approval; busy: boolean; onResolve: (id: string, approve: boolean, edit?: Snapshot, calendarEdit?: Snapshot,
-    batchEdits?: Array<{ subject: string; text: string }>) => void;
+function ApprovalEditor({ item, busy, mode, onResolve }: {
+  item: Approval; busy: boolean; mode: 'live' | 'sandbox'; onResolve: (id: string, approve: boolean, edit?: Snapshot, calendarEdit?: Snapshot,
+    batchEdits?: Array<{ subject: string; text: string }>, delivery?: 'draft' | 'send') => void;
 }) {
   const [subject, setSubject] = useState(raw(item.editable_payload?.subject));
   const [text, setText] = useState(raw(item.editable_payload?.text));
@@ -116,8 +126,11 @@ function ApprovalEditor({ item, busy, onResolve }: {
   const [batchEdits, setBatchEdits] = useState(() => item.batch_actions?.map((message) => ({
     subject: raw(message.after?.subject), text: raw(message.after?.text),
   })));
-  const canEditReply = item.proposed_action.kind === 'send' || item.proposed_action.kind === 'draft';
-  const canEditCalendar = item.proposed_action.kind === 'calendar' && Boolean(item.editable_payload);
+  const agentReply = item.proposed_action.playbook === 'agent_reply';
+  const meetingOffer = item.proposed_action.playbook === 'meeting_offer';
+  const meetingBooking = item.proposed_action.playbook === 'meeting_booking';
+  const canEditReply = !meetingOffer && (item.proposed_action.kind === 'send' || item.proposed_action.kind === 'draft');
+  const canEditCalendar = !meetingBooking && item.proposed_action.kind === 'calendar' && Boolean(item.editable_payload);
   const [clock, setClock] = useState(0);
   useEffect(() => {
     setClock(Date.now());
@@ -128,9 +141,12 @@ function ApprovalEditor({ item, busy, onResolve }: {
   const expired = clock > 0 && seconds === 0;
   const contact = item.proposed_action.effectiveContact;
   const kind = item.proposed_action.kind;
-  const title = kind === 'draft' && contact ? 'Reply to ' + contact : kind === 'send' && contact ? 'Email to ' + contact
+  const title = meetingOffer ? 'Propose a meeting to ' + contact : meetingBooking ? 'Confirmed meeting'
+    : kind === 'draft' && contact ? 'Reply to ' + contact : kind === 'send' && contact ? 'Email to ' + contact
     : kind === 'calendar' ? 'Calendar change' : playbookName(item.proposed_action.playbook);
-  const why = approvalReasons[item.triggered_rule_id] ?? item.reason;
+  const why = meetingOffer ? approvalReasons.MEETING_OFFER_APPROVAL :
+    meetingBooking ? 'The sender confirmed the proposed time. Approve to add it to your calendar and invite them.' :
+    approvalReasons[item.triggered_rule_id] ?? item.reason;
   const hours = Math.floor(seconds / 3600);
   const left = !clock ? '' : expired ? 'Expired' : hours >= 1 ? `Expires in ${hours} h` : `Expires in ${Math.max(1, Math.floor(seconds / 60))} min`;
   return <article className="approval-card">
@@ -153,60 +169,69 @@ function ApprovalEditor({ item, busy, onResolve }: {
           setBatchEdits(batchEdits.map((entry, row) => row === index ? { ...entry, text: event.target.value } : entry))} /></label>
       </li>)}
     </ol> : canEditReply ? <>
-      <label>Subject<input value={subject} onChange={(event) => setSubject(event.target.value)} /></label>
+      <label>Subject<input value={subject} readOnly={agentReply} onChange={(event) => setSubject(event.target.value)} /></label>
       <label>Message<textarea value={text} onChange={(event) => setText(event.target.value)} rows={6} /></label>
+    </> : meetingOffer ? <>
+      <label>Subject<input readOnly value={subject} /></label>
+      <label>Message<textarea readOnly value={text} rows={6} /></label>
     </> : item.proposed_action.after && <dl className="inbox-fields">
       {Object.entries(item.proposed_action.after).filter(([field]) => !['id', 'etag'].includes(field)).map(([field, value]) =>
         <div key={field}><dt>{label(field)}</dt><dd>{display(field, value)}</dd></div>)}
     </dl>}
     </div>
     <footer className="approval-foot">
+      <AgentMailLink mode={mode} threadId={item.thread_id} messageId={item.message_id} />
       <button className="inbox-button" type="button" disabled={busy || expired} onClick={() => onResolve(item.approval_id, false)}>Decline</button>
+      {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || !text.trim()}
+        onClick={() => onResolve(item.approval_id, true, { subject, text }, undefined, undefined, 'draft')}>Save as draft</button>}
       <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || Boolean(canEditReply && (!subject.trim() || !text.trim())) ||
         (canEditCalendar && (!start || !end || start >= end)) || batchEdits?.some((message) => !message.subject.trim() || !message.text.trim())}
         onClick={() => onResolve(item.approval_id, true, canEditReply ? { subject, text } : undefined,
           canEditCalendar ? { start: start + ':00Z', end: end + ':00Z' } : undefined, batchEdits)}>
         {item.batch_actions?.length ? 'Approve batch' : item.triggered_rule_id === 'AGENT_LOOP_PREVENTED' ? 'Reset thread budget' :
-          item.proposed_action.kind === 'review' ? 'Acknowledge' : canEditReply ? 'Approve and send' : 'Approve'}
+          item.proposed_action.kind === 'review' ? 'Acknowledge' : meetingBooking ? 'Approve and invite' : kind === 'draft' && !agentReply ? 'Save as draft' : canEditReply || meetingOffer ? 'Approve and send' : 'Approve'}
       </button>
     </footer>
   </article>;
 }
 
-function ApprovalsView({ pending, busy, onResolve }: {
-  pending: Approval[];
-  busy: boolean;
-  onResolve: Parameters<typeof ApprovalEditor>[0]['onResolve'];
+function ApprovalsView({ inboxId, revision, busy, onResolve }: {
+  inboxId: string; revision: number; busy: boolean; onResolve: Parameters<typeof ApprovalEditor>[0]['onResolve'];
 }) {
   const [priority, setPriority] = useState('');
-  const [filtered, setFiltered] = useState<Approval[] | null>(null);
-  const [error, setError] = useState('');
-  const ids = pending.map((item) => item.approval_id).join(',');
-  useEffect(() => {
-    if (!priority) return;
-    let active = true;
-    setFiltered(null);
-    setError('');
-    api<{ approvals: Approval[] }>('approvals?priority=' + encodeURIComponent(priority))
-      .then(({ approvals }) => { if (active) setFiltered(approvals.filter((item) => item.status === 'PENDING')); })
-      .catch((failure) => { if (active) setError(showError(failure)); });
-    return () => { active = false; };
-  }, [priority, ids]);
-  const items = priority ? filtered : pending;
-  return <Panel title={`Waiting for you${items?.length ? ` (${items.length})` : ''}`} icon={<ListChecks size={18} />} action={
-    <label className="inline-field">Show <select value={priority} onChange={(event) => {
-      setFiltered(null);
-      setError('');
-      setPriority(event.target.value);
-    }}>
-      <option value="">All priorities</option><option value="high">High</option>
-      <option value="medium">Medium</option><option value="low">Low</option>
-    </select></label>}>
-    {error ? <p role="alert" className="inbox-error">{error}</p> : !items
-      ? <Empty>Loading approvals.</Empty>
-      : !items.length ? <Empty>Nothing is waiting for you. New replies and sends from your agents will appear here.</Empty>
-      : <div className="approval-list">{items.map((item) =>
-        <ApprovalEditor key={item.approval_id} item={item} busy={busy} onResolve={onResolve} />)}</div>}
+  const [history, setHistory] = useState(false);
+  const mode = inboxId === 'sandbox' ? 'sandbox' : 'live';
+  const fetchApprovals = useCallback(async (cursor?: string) => {
+    const page = await api<{ approvals: Approval[]; next_before_id: string | null }>('approvals?' +
+      pageQuery(cursor, { ...(priority ? { priority } : {}), ...(!history ? { status: 'pending' } : {}) }));
+    return { items: page.approvals, next_before_id: page.next_before_id };
+  }, [inboxId, priority, history]);
+  const page = useCursorPage(JSON.stringify([inboxId, priority, history]), revision, fetchApprovals);
+  return <Panel title={history ? 'Approval history' : 'Waiting for you'} icon={<ListChecks size={18} />} action={
+    <div className="inbox-actions">
+      <label className="inline-field">Status <select value={history ? 'all' : 'pending'} onChange={(event) => setHistory(event.target.value === 'all')}>
+        <option value="pending">Waiting</option><option value="all">All decisions</option>
+      </select></label>
+      <label className="inline-field">Priority <select value={priority} onChange={(event) => setPriority(event.target.value)}>
+        <option value="">All priorities</option><option value="high">High</option>
+        <option value="medium">Medium</option><option value="low">Low</option>
+      </select></label>
+    </div>}>
+    {!page.loading && !page.error && !page.items.length && <Empty>{history ? 'No approvals match these filters.' : 'Nothing is waiting for you.'}</Empty>}
+    <div className="approval-list">{page.items.map((item) => item.status === 'PENDING' ?
+      <ApprovalEditor key={item.approval_id} item={item} busy={busy} mode={mode} onResolve={onResolve} /> :
+      <details key={item.approval_id} className="inbox-item">
+        <summary><Tag tone={item.status === 'APPROVED' ? 'green' : item.status === 'REVIEW_REQUIRED' ? 'amber' : 'neutral'}>{label(item.status)}</Tag>
+          {' '}<strong>{playbookName(item.proposed_action.playbook)}</strong>{item.proposed_action.effectiveContact ? ' · ' + item.proposed_action.effectiveContact : ''}</summary>
+        <p>{item.reason}</p>
+        {item.reconciliation && <p>{item.reconciliation}</p>}
+        <AgentMailLink mode={mode} threadId={item.thread_id} messageId={item.message_id} />
+        {item.proposed_action.after && <dl className="inbox-fields">
+          {Object.entries(item.proposed_action.after).filter(([field]) => !['id', 'etag'].includes(field)).map(([field, value]) =>
+            <div key={field}><dt>{label(field)}</dt><dd>{display(field, value)}</dd></div>)}
+        </dl>}
+      </details>)}</div>
+    <CursorControls {...page} />
   </Panel>;
 }
 
@@ -247,13 +272,14 @@ function PolicyView({ reload }: { reload: () => Promise<void> }) {
   </Panel>;
 }
 
-function Monitor({ runs, steps, loadTrace, connected, traceRun, selectedStep }: {
-  runs: Run[]; steps: Step[]; loadTrace: (id: string) => void; connected: boolean; traceRun: string | null; selectedStep: string | null;
+function Monitor({ runPage, steps, loadTrace, connected, traceRun, selectedStep }: {
+  runPage: ReturnType<typeof useCursorPage<Run>>; steps: Step[]; loadTrace: (id: string) => void; connected: boolean; traceRun: string | null; selectedStep: string | null;
 }) {
   useEffect(() => {
     if (selectedStep) document.getElementById('trace-' + selectedStep)?.scrollIntoView({ block: 'nearest' });
   }, [selectedStep, steps]);
   const latest = steps[steps.length - 1];
+  const runs = runPage.items;
   return <div className="inbox-stack">
     <Panel title="Run history" icon={<ListChecks size={18} />}>
       {!runs.length ? <Empty>Agent runs appear here with every step they took.</Empty> : <div className="inbox-table-wrap"><table>
@@ -268,6 +294,7 @@ function Monitor({ runs, steps, loadTrace, connected, traceRun, selectedStep }: 
           <td><button className="inbox-button" onClick={() => loadTrace(run.id)}>Inspect trace</button></td>
         </tr>)}</tbody>
       </table></div>}
+      <CursorControls {...runPage} />
     </Panel>
     <Panel title="Trace monitor" icon={<Activity size={18} />} action={<Tag tone={connected ? 'green' : 'amber'}>{connected ? 'Live' : 'Reconnecting'}</Tag>}>
       {latest && <div className="inbox-actions">
@@ -299,7 +326,7 @@ export function InboxWorkspace() {
   const { session, refresh: refreshGoogleSession } = useGoogleSession();
   const [view, setView] = useState<View>('home');
   const [data, setData] = useState<Briefing | null>(null);
-  const [runs, setRuns] = useState<Run[]>([]);
+  const inboxId = session?.active_inbox_id ?? 'sandbox';
   const [steps, setSteps] = useState<Step[]>([]);
   const [traceRun, setTraceRun] = useState<string | null>(null);
   const [selectedStep, setSelectedStep] = useState<string | null>(null);
@@ -308,6 +335,11 @@ export function InboxWorkspace() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [revision, setRevision] = useState(0);
+  const fetchRuns = useCallback(async (cursor?: string) => {
+    const page = await api<{ runs: Run[]; next_before_id: string | null }>('runs?' + pageQuery(cursor));
+    return { items: page.runs, next_before_id: page.next_before_id };
+  }, []);
+  const runPage = useCursorPage(inboxId, revision, fetchRuns);
   const [showResume, setShowResume] = useState(false);
   const [resumeReason, setResumeReason] = useState('');
   const reloadSequence = useRef(0);
@@ -326,10 +358,9 @@ export function InboxWorkspace() {
   const reload = useCallback(async () => {
     const request = ++reloadSequence.current;
     try {
-      const [briefing, history] = await Promise.all([api<Briefing>('briefing'), api<{ runs: Run[] }>('runs')]);
+      const briefing = await api<Briefing>('briefing');
       if (request !== reloadSequence.current) return;
       setData(briefing);
-      setRuns(history.runs);
       setRevision((value) => value + 1);
     } catch (err) { if (request === reloadSequence.current) setError(showError(err)); }
   }, []);
@@ -399,7 +430,7 @@ export function InboxWorkspace() {
 
   const title = views.find((item) => item.id === view)!.label;
   const simple = views.find((item) => item.id === view)!.simple;
-  const active = runs.some((run) => run.status === 'RUNNING');
+  const active = runPage.items.some((run) => run.status === 'RUNNING');
   const halted = !!data?.halted;
   const blocked = !data || busy || active || halted;
 
@@ -474,17 +505,17 @@ export function InboxWorkspace() {
       {view === 'home' ? <HomeView data={platformData} session={session} waiting={data?.needs_attention.length ?? 0}
           aiReady={!data || data.agent_mode === 'llm'} onError={reportError} /> :
         !data ? <Empty><button className="inbox-button" onClick={() => void reload()}>Reload inbox state</button></Empty> :
-        view === 'agents' ? <AgentsView data={platformData} revision={platformRevision} onError={reportError}
+        view === 'agents' ? <AgentsView data={platformData} revision={platformRevision} inboxId={inboxId} onError={reportError}
           onTrace={(id) => void inspect(id, true)} /> :
         view === 'recipes' ? <RecipesView data={platformData} revision={platformRevision} onError={reportError}
           onTrace={(id) => void inspect(id, true)} /> :
-        view === 'approvals' ? <ApprovalsView pending={data.needs_attention} busy={busy || halted}
-          onResolve={(id, approve, edit, calendarEdit, batchEdits) => void act(() => api(`approvals/${id}`, 'POST', { approve, edit, calendarEdit, batchEdits }),
+        view === 'approvals' ? <ApprovalsView inboxId={inboxId} revision={revision} busy={busy || halted}
+          onResolve={(id, approve, edit, calendarEdit, batchEdits, delivery) => void act(() => api(`approvals/${id}`, 'POST', { approve, edit, calendarEdit, batchEdits, delivery }),
             approve ? 'Approval recorded.' : 'Request rejected.')} /> :
         view === 'policy' ? <PolicyView reload={reload} /> :
         <>
           <ThreadExecutionStack revision={revision} runId={traceRun} onTrace={(id, step) => void inspect(id, false, step)} />
-          <Monitor runs={runs} steps={steps} loadTrace={(id) => void inspect(id)}
+          <Monitor runPage={runPage} steps={steps} loadTrace={(id) => void inspect(id)}
             connected={connected} traceRun={traceRun} selectedStep={selectedStep} />
         </>}
     </main>

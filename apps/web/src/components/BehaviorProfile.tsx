@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useState, type ReactNode } from 'reac
 import { Section } from './Section';
 
 type Behavior = { inbox_id: string; markdown: string; built_by: 'ai' | 'stats' | 'user' | null; source_count: number;
-  built_at: string | null; updated_at: string | null; building: boolean };
+  built_at: string | null; updated_at: string | null; building: boolean; build_error?: string | null };
 
 const call = async (method: string, path = '', body?: unknown) => {
   const response = await fetch('/api/inbox/platform/behavior' + path, {
@@ -115,6 +115,7 @@ export function BehaviorProfile() {
         <div className="doc-frame-bar"><span>behavior.md</span>{profile.updated_at && <span>{origin}{origin && ', '}{when(profile.updated_at)}</span>}</div>
         <MarkdownView text={profile.markdown} />
       </div> : <p className="block-note">No file yet. Use Rebuild after you’ve replied to a few emails.</p>}
+    {profile?.build_error && <p role="alert" className="inbox-error">Could not learn from Gmail. {profile.build_error.replaceAll('_', ' ')}</p>}
     {status && <p className="block-status" role="status">{status}</p>}
   </Section>;
 }

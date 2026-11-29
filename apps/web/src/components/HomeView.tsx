@@ -3,7 +3,8 @@
 import { ArrowRight, Bot, ListChecks, Pause, Play, Plug, Sparkles, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
-import { nice, platform, serviceIcon, serviceLabel, type Agent, type PlatformData } from './AgentConsole';
+import type { AutonomyMode } from '@siftvane/shared';
+import { AgentAutonomy, nice, platform, serviceIcon, serviceLabel, type Agent, type PlatformData } from './AgentConsole';
 import { Section } from './Section';
 import type { OperatorSession } from './GoogleSession';
 
@@ -11,7 +12,7 @@ const ideas = [
   'Reply to the emails I would normally answer, in my style',
   'When a customer asks about my product, draft a reply',
   'Every day, save invoice PDFs to Drive and log them in a Google Sheet',
-  'Add the dates from my kid’s school emails to my calendar',
+  'Schedule meetings from incoming email using my behavior file and Google Calendar',
 ];
 
 const every = (agent: Agent) => {
@@ -38,6 +39,7 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
   data: PlatformData; session: OperatorSession | null; waiting: number; aiReady: boolean; onError: (message: string) => void;
 }) {
   const [instruction, setInstruction] = useState('');
+  const [autonomy, setAutonomy] = useState<AutonomyMode>('approval');
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState('');
   // Removed agents and the bookkeeping records of direct MCP tool calls are not agents the user made.
@@ -48,7 +50,7 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
 
   const create = async () => {
     setCreating(true);
-    try { await platform('agents', 'POST', { instruction: instruction.trim() }); setInstruction(''); await data.reload(); }
+    try { await platform('agents', 'POST', { instruction: instruction.trim(), autonomy_mode: autonomy }); setInstruction(''); await data.reload(); }
     catch (failure) { onError(failure instanceof Error ? nice(failure.message) : 'The agent could not be created.'); }
     finally { setCreating(false); }
   };
@@ -85,6 +87,7 @@ export function HomeView({ data, session, waiting, aiReady, onError }: {
         <button type="submit" className="composer-send" disabled={creating || instruction.trim().length < 4}>
           <Bot size={17} /> {creating ? 'Planning…' : 'Create agent'}</button>
       </div>
+      <AgentAutonomy value={autonomy} onChange={setAutonomy} disabled={creating} />
       <div className="composer-ideas" aria-label="Ideas to start from">
         {ideas.map((idea) => <button key={idea} type="button" disabled={creating} onClick={() => setInstruction(idea)}>{idea}</button>)}
       </div>
