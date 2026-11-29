@@ -32,5 +32,19 @@ export function scanOutboundSecrets(text: string): string | null {
   ) {
     return 'password reset link';
   }
+  if (/\b(?:password|passcode|otp|pin)\s*[:=]\s*\S+/i.test(text)) return 'personal credential';
+  if (/\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b/i.test(text) && /\bIBAN\b/i.test(text)) return 'IBAN';
+  if (/\b(?:routing(?: number| code)?|sort code)\s*[:=]?\s*[\d -]{6,12}/i.test(text) &&
+      /\baccount(?: number| no\.?)?\s*[:=]?\s*[\d -]{6,20}/i.test(text)) return 'bank account details';
+  if (/\b(?:aadhaar|aadhar|uidai)\s*(?:number|no\.?)?\s*[:=]?\s*\d{4}[ -]?\d{4}[ -]?\d{4}\b/i.test(text) ||
+      /\b(?:ssn|social security(?: number)?)\s*[:=]?\s*\d{3}[ -]?\d{2}[ -]?\d{4}\b|\b\d{3}-\d{2}-\d{4}\b/i.test(text)) return 'government identifier';
+  for (const match of text.matchAll(/\b(?:\d[ -]?){12,18}\d\b/g)) {
+    const digits = match[0].replace(/\D/g, '');
+    const sum = [...digits].reverse().reduce((total, digit, index) => {
+      const value = Number(digit) * (index % 2 === 0 ? 1 : 2);
+      return total + (value > 9 ? value - 9 : value);
+    }, 0);
+    if (sum % 10 === 0 && /^[2-6]/.test(digits)) return 'payment card number';
+  }
   return null;
 }

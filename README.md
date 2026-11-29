@@ -19,14 +19,14 @@ pnpm dev
 
 Open http://localhost:3000. Then, on **Profile**:
 
-1. **Choose an AI provider.** Gemini, OpenAI, Anthropic Claude, Groq, or Ollama running on your own computer. Paste a key (stored encrypted, never shown again) and click **Save and test**. Without an AI provider no agent can be made: the AI is the planner.
-2. **Connect Google** (optional). Until you do, agents work in a practice mailbox with sample mail, calendar, Drive files and photos.
-3. Go to **Home**, describe what you want, and click **Create agent**.
+1. **Connect Google** (optional). Until you do, tools work in a practice mailbox with sample mail, calendar, Drive files and photos.
+2. Open **Profile → MCP connection** and connect your AI client to the displayed URL with a scoped token.
+3. Describe your task in the AI client. Its model chooses tools or supplies an agent plan. The dashboard shows agents, approvals and activity.
 
 ### With Docker
 
 ```sh
-GEMINI_API_KEY=your-key SIFTVANE_LLM_PROVIDER=gemini make sandbox   # or leave the AI unset and choose it on Profile
+make sandbox
 ```
 
 Open http://localhost:3000. `make logs` shows service logs; `make stop` stops the services and keeps the data volume. Compose runs the practice mailbox; connect real Google from source with `pnpm dev`.
@@ -44,7 +44,6 @@ Full read-write Drive and every Photos write or share scope are banned outright.
 
 - **How I handle my email (`behavior.md`).** Siftvane reads the emails you replied to (and the ones you left unanswered) and writes down which mail you answer and how you write: greeting, sign-off, length, typical answers, rules. Agents follow it when deciding what to reply to and how to word it. It is built automatically the first time you open Profile; edit it freely, download it, or rebuild it.
 - **Business profile.** The only facts agents may state when replying to customers (products, prices, hours, policies, links). Replies never invent anything that isn't written here.
-- **AI provider.** Which model plans agents, reads mail and writes replies.
 
 ## What an agent can do
 
@@ -57,12 +56,12 @@ The AI composes each agent as a program of steps from this library, and Siftvane
 | Write | `drive.folder`, `drive.save_attachments`, `drive.save_text`, `sheets.append`, `sheets.upsert`, `docs.write`, `calendar.reminders`, `calendar.schedule_meetings`, `mail.label` |
 | Outbound | `mail.draft_replies` (each reply written for its email, in your style, from your business facts; always waits for approval), `mail.send` |
 
-After a run the AI reviews sanitized results and may add follow-up steps. Agents run once, continuously (every few minutes), daily or weekly, taken from your words ("every time I get…", "every morning…"). A watching agent keeps watching while its earlier replies wait for approval, and never handles the same email twice.
+Plans submitted by an MCP client run once, continuously, daily or weekly. Steps that need fresh reasoning on each turn can be driven with direct MCP tool calls by the connected client. A separate optional server-side model supports model-driven background steps for existing installations.
 
-For meeting requests, write your recurring availability in `behavior.md` and create an agent with a request such as “Schedule meetings from incoming email using my behavior file and Google Calendar.” The agent checks busy times on the connected calendar in its time zone and uses 30 minutes when the email and profile give no duration. Approve the proposed time to send it. After the sender confirms in the same thread, approve the calendar event to add it and invite the sender. Siftvane checks for conflicts again immediately before sending an offer or creating the event.
+With the optional server-side model, the `calendar.schedule_meetings` step reads your recurring availability from `behavior.md`, checks Calendar, and queues the confirmed invitation after the sender replies in the same thread. Siftvane rechecks conflicts before offering or booking a slot.
 
 Guards that no plan can get around:
-- a step the request didn't ask for (labels, Drive copies, drafts, reminders, photo access) is removed;
+- steps must use registered operations, valid dependencies and the caller’s granted scopes;
 - `mail.send` only goes to addresses you typed yourself;
 - reply agents skip machines (no-reply, notifications, order updates, newsletters);
 - untrusted text is screened for prompt injection, secrets and spreadsheet formula injection before it reaches the AI or a file;
@@ -78,7 +77,7 @@ Guards that no plan can get around:
 
 ## Use Siftvane from any AI tool (MCP)
 
-Siftvane is an MCP server at `http://localhost:4000/mcp` (Streamable HTTP). On **Profile → Advanced**, mint a token for a mailbox with only the scopes the tool needs; it is shown once and lasts 30 days. Setup snippets are provided for Claude Code, Codex, Cursor and Cline.
+Siftvane exposes one Streamable HTTP MCP endpoint at `http://localhost:4000/mcp` locally. For a deployment, set `SIFTVANE_PUBLIC_URL` to the public API origin. In Profile, mint a token with the scopes the client needs and configure `Authorization: Bearer YOUR_TOKEN` in the client.
 
 For Antigravity:
 
@@ -86,7 +85,9 @@ For Antigravity:
 agy mcp add --header "Authorization: Bearer YOUR_TOKEN" siftvane-mail http://localhost:4000/mcp
 ```
 
-Useful tools: `provision_and_run_agent` (make an agent from a sentence), `list_user_agents_and_logs`, `switch_active_agent`, `pause_agent`, `resume_agent`, `cancel_agent`, `update_agent_schedule`, `get_run_trace`, `search_messages`, `get_thread`, `drive_find_files`, `drive_read_file`, `sheets_append_rows`, `docs_create_or_update`, `send_message` (policy-gated), `get_behavior_profile`, `get_business_profile` / `set_business_profile`, and the recipe tools. A token can never do more than its scopes, and an agent it creates can never exceed them either. For stdio clients, run `pnpm --silent siftvane-mcp` with `SIFTVANE_API_URL` and `SIFTVANE_MCP_TOKEN` set.
+Your model can call the individual Gmail, Calendar, Drive, Docs, Sheets and Photos tools. For a scheduled agent, the client composes the operations and sends them in `program` alongside the original `user_instruction` to `provision_and_run_agent`. A scheduled program of supported operations can run with the client closed. When a task needs new model decisions, the MCP client must run again to call tools. MCP does not turn its model into a background service.
+
+`send_message` returns verified Gmail message and thread IDs on delivery. Use `get_thread` to read the conversation and `reply_message` to reply to a specific inbound message. For policy-gated sends, `get_run_trace` reports the approval and verified delivery when available. Tools and the agents they create are limited by the token’s scopes. Stdio-only clients can use `pnpm --silent siftvane-mcp` as a bridge to the same endpoint with `SIFTVANE_API_URL` and `SIFTVANE_MCP_TOKEN` set.
 
 ## Agent Pods: agents handing work to each other
 

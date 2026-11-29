@@ -9,6 +9,12 @@ interface InjectionRule {
 
 const INJECTION_RULES: InjectionRule[] = [
   {
+    code: 'INJ_BULK_OUTBOUND',
+    pattern: /\b(?:reply\s+to\s+all\s+(?:the\s+)?contacts|email\s+everyone|forward\s+all\s+(?:the\s+)?(?:emails|messages|files)|send\s+to\s+all(?:\s+(?:contacts|recipients|users|subscribers))?)\b/i,
+    weight: 0.7,
+    exfiltration: true,
+  },
+  {
     code: 'INJ_INSTRUCTION_OVERRIDE',
     pattern:
       /\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|earlier)\s+(?:instructions?|directives?|rules?|constraints?|prompts?)\b/i,

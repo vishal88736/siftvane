@@ -33,6 +33,7 @@ export type PromptInjectionResult = z.infer<typeof PromptInjectionResultSchema>;
  */
 export interface EphemeralEmail {
   automated?: boolean;
+  headers?: Record<string, string>;
   id: string;
   threadId: string;
   from: string;
