@@ -21,7 +21,7 @@ export class SandboxInboxAdapter implements MailboxAdapter {
       return {
         id: message.id, threadId: message.threadId, from: message.from, to: [], date: message.receivedAt,
         subject: message.subject, body: stripHtml(message.text), html: message.html, snippet: message.text.slice(0, 140),
-        labels: labels ?? message.labels, hasAttachments: Boolean(message.attachments?.length),
+        headers: message.headers, labels: labels ?? message.labels, hasAttachments: Boolean(message.attachments?.length),
         attachmentParts: message.attachments, verifiedSender: message.verifiedSender,
         trust_level: 'untrusted_external', quarantined: Boolean(forged.length) || flags.detected || Boolean(mismatch),
         threat_signals: [...forged, ...flags.signals, ...(mismatch ? ['SENDER_REPLY_TO_MISMATCH'] : [])],

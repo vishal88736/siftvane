@@ -1,11 +1,11 @@
 import type { InboxCalendarEvent } from '@siftvane/shared';
-import { GoogleCalendar, GoogleCalendarLiveAdapter } from '../calendar/google.js';
+import { GoogleCalendar, GoogleCalendarLiveAdapter, googleEventTimes } from '../calendar/google.js';
 import type { ReaderMessage } from '../sandbox/seed.js';
 import type { GoogleAccounts } from '../auth/google.js';
 import { GmailLiveAdapter } from '../mail/gmail.js';
 import { address } from './reader.js';
-import type { ActionKind, Claim, InboxTarget, MailSearch, Mode, SafeAction, Snapshot, Tier } from './contracts.js';
-import { outboundPayload } from './policy.js';
+import type { ActionKind, Claim, InboxTarget, MailDelivery, MailSearch, Mode, SafeAction, Snapshot, Tier } from './contracts.js';
+import { automatedSender, outboundPayload } from './policy.js';
 import type { InboxStore } from './store.js';
 import { canonicalJson, sha256 } from './trace.js';
 import { verifiedState } from '../workspace/types.js';
@@ -19,6 +19,19 @@ export function comparable(value: Snapshot): Snapshot {
 
 export const matches = (left: Snapshot, right: Snapshot) =>
   canonicalJson(comparable(left)) === canonicalJson(comparable(right));
+
+export function targetSnapshot(mode: Mode, kind: ActionKind, value: Snapshot): Snapshot {
+  if (mode === 'sandbox' || !value) return value;
+  if (kind === 'calendar') return { ...value, ...googleEventTimes(value as InboxCalendarEvent) };
+  if (kind === 'send' && value.delivery) {
+    const { delivery: _delivery, ...payload } = value;
+    return payload;
+  }
+  return value;
+}
+
+export const matchesTarget = (mode: Mode, kind: ActionKind, left: Snapshot, right: Snapshot) =>
+  matches(targetSnapshot(mode, kind, left), targetSnapshot(mode, kind, right));
 
 const outboundState = (action: SafeAction, tier: Tier) => {
   const payload = outboundPayload(action, tier);
@@ -175,7 +188,7 @@ export class LiveTarget implements InboxTarget {
     const names = new Map(labels?.labels?.map((label) => [label.id, label.name]));
     return messages.map((email) => ({
       id: email.id, threadId: email.threadId, from: email.from, subject: email.subject,
-      replyTo: email.replyTo, internetId: email.internetId, references: email.references, contextOnly: email.contextOnly,
+      headers: email.headers, replyTo: email.replyTo, internetId: email.internetId, references: email.references, contextOnly: email.contextOnly,
       verifiedSender: email.verifiedSender,
       receivedAt: new Date(email.date).toISOString(), text: email.body, html: email.html,
       attachmentNames: email.attachmentNames, attachments: email.attachmentParts, labels: email.labels.map((id) => names.get(id) ?? id).sort(), sent: email.labels.includes('SENT'),
@@ -200,16 +213,21 @@ export class LiveTarget implements InboxTarget {
   }
 
   private async readSent(providerId: string): Promise<Snapshot> {
+    const read = async (id: string) => {
+      const message = await this.request<{ raw: string; id?: string; threadId?: string }>(`/messages/${encodeURIComponent(id)}?format=raw`);
+      const payload = parseWireMime(message.raw, 'SENT');
+      const delivery: MailDelivery | undefined = message.id === id && message.threadId && /^[\w-]{1,160}$/.test(message.threadId)
+        ? { message_id: id, thread_id: message.threadId } : undefined;
+      return payload && delivery ? { ...payload, delivery } : payload;
+    };
     if (providerId.startsWith('gmail:')) {
-      const message = await this.request<{ raw: string }>(`/messages/${encodeURIComponent(providerId.slice(6))}?format=raw`);
-      return parseWireMime(message.raw, 'SENT');
+      return read(providerId.slice(6));
     }
     const ids = [messageId(providerId), legacyMessageId(providerId)];
     const list = await this.request<GmailList>('/messages?' + new URLSearchParams({ q: `in:sent {${ids.map((id) => 'rfc822msgid:' + id).join(' ')}}` }));
     if (!list.messages?.length) return null;
     if (list.messages.length !== 1) throw new Error('DUPLICATE_PROVIDER_RECEIPTS');
-    const message = await this.request<{ raw: string }>(`/messages/${encodeURIComponent(list.messages[0].id)}?format=raw`);
-    return parseWireMime(message.raw, 'SENT');
+    return read(list.messages[0].id);
   }
 
   private async readDraft(providerId: string): Promise<Snapshot> {
@@ -272,14 +290,17 @@ export class LiveTarget implements InboxTarget {
       if (this.connection && this.connection.accounts.redact(this.connection.inboxId, payload.subject + '\n' + payload.body) !== payload.subject + '\n' + payload.body) {
         throw new Error('OUTBOUND_CONTENT_BLOCKED');
       }
-      const original = this.gmail instanceof GmailLiveAdapter && action.sourceId && !action.sourceId.startsWith('mcp:')
-        ? await this.gmail.getMessage(action.sourceId) : null;
+      const original = this.gmail instanceof GmailLiveAdapter && action.playbook !== 'agent_send' &&
+        action.sourceId && !action.sourceId.startsWith('mcp:') ? await this.gmail.getMessage(action.sourceId, signal) : null;
+      if (original?.quarantined) throw new Error('MESSAGE_QUARANTINED');
+      if (original && automatedSender(address(original.from), original.headers)) throw new Error('AUTOMATED_SENDER');
       const cleanSubject = (text: string) => text.replace(/^(?:re\s*:\s*)+/i, '').trim().toLowerCase();
       const messageRef = (id: string) => id.length <= 100 && /^<[^<>\s\x00-\x1f]+>$/.test(id);
       const replyTo = original && (
         address(original.from) === payload.to || (original.labels.includes('SENT') && original.to.some((recipient) => address(recipient) === payload.to))
       ) && original.internetId && messageRef(original.internetId) && cleanSubject(original.subject) === cleanSubject(payload.subject) ? original : null;
-      if ((action.playbook === 'agent_reply' || action.playbook === 'meeting_offer') && !replyTo) {
+      if ((action.requireThread || action.playbook === 'agent_reply' || action.playbook === 'meeting_offer') &&
+          (!replyTo || (action.threadId && replyTo.threadId !== action.threadId))) {
         throw new Error('GMAIL_REPLY_THREAD_UNAVAILABLE');
       }
       const boundary = 'siftvane-' + sha256(id).slice(0, 32);
@@ -307,7 +328,7 @@ export class LiveTarget implements InboxTarget {
 
   async restore(claim: Claim, signal: AbortSignal) {
     const current = await this.read(claim, claim.providerId);
-    if (!matches(current, claim.after)) throw new Error('TARGET_CHANGED_SINCE_RUN');
+    if (!matchesTarget(claim.mode, claim.kind, current, claim.after)) throw new Error('TARGET_CHANGED_SINCE_RUN');
     if (claim.kind === 'calendar' && claim.after?.meet_url && current?.meet_url !== claim.after.meet_url) throw new Error('TARGET_CHANGED_SINCE_RUN');
     if (claim.kind === 'calendar') await this.google.write(claim.target, current, claim.before, signal, claim.plan.notifyCalendarGuests);
     else if (claim.kind === 'mail') await this.changeLabels(claim.target, current, claim.before, signal);

@@ -461,10 +461,10 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
     if (!exportable && Number(meta.size ?? Infinity) > maxBytes) return { file, text: '' };
     if (!exportable && !['pdf', 'text'].includes(file.kind)) return { file, text: '' };
     const response = await this.accounts.api(this.inboxId, 'drive:read', base + (exportable ? '/export?mimeType=text/plain' : '?alt=media'), this.guard);
-    if (!response.ok) return { file, text: '' };
+    if (!response.ok) throw new Error('GOOGLE_WORKSPACE_READ_' + response.status);
     const data = Buffer.from(await response.arrayBuffer());
     if (data.length > maxBytes) return { file, text: '' };
-    return { file, text: file.kind === 'pdf' ? await pdfText(data).catch(() => '') : data.toString('utf8') };
+    return { file, text: file.kind === 'pdf' ? await pdfText(data) : data.toString('utf8') };
   }
 
   private usesPicker() {

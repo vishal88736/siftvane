@@ -17,7 +17,7 @@ const stepSchema = z.object({
 
 export const workflowPlanSchema = z.object({
   version: z.literal(1),
-  planner: z.enum(['deterministic-intent-compiler', 'llm-planner']),  // 'deterministic-intent-compiler' only labels interactive records
+  planner: z.enum(['deterministic-intent-compiler', 'llm-planner', 'mcp-client']),
   template: z.enum(templates),
   matched_playbooks: z.array(z.string()).max(8),
   services: z.array(z.enum(['gmail', 'calendar', 'drive', 'docs', 'sheets', 'photos'])).max(6),
@@ -56,8 +56,11 @@ export const emailsIn = (text: string) => [...new Set([...text.matchAll(/[\w.+-]
  * How often the user's own words say the agent should run. Only time phrases are read (no task words): small models
  * sometimes answer "one_shot" for "every time I get…", and the user's explicit recurrence wins.
  */
+export const explicitlyOneShot = (instruction: string) => /\b(?:once|one[- ](?:time|off)|single(?: run)?)\b/i.test(instruction);
+
 export function statedSchedule(instruction: string): CompiledIntent['scheduleMode'] {
   const text = instruction.toLowerCase();
+  if (explicitlyOneShot(instruction)) return 'one_shot';
   if (/\b(?:every day|daily|each day|each morning|every morning|every evening|each evening)\b/.test(text)) return 'daily';
   if (/\b(?:every week|weekly|each week)\b/.test(text)) return 'weekly';
   return /\b(?:keep watching|watch (?:my|the|our) inbox|keep (?:a )?(?:log|track|record|running sheet)|whenever someone emails|every [a-z ]{1,40}?(?:i|we) (?:get|receive)|continuous(?:ly)?|monitor|whenever|as they arrive|every time|each time|any time|anytime|when(?:ever)? (?:i|we) (?:get|receive)|when (?:a |an )?new|(?:all|any) new|24\/7)(?![a-z])/.test(text)

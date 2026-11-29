@@ -11,7 +11,7 @@ import type { ActionKind, ApprovalDecision, Attention, Change, Claim, Decision, 
 import { addUsage, emptyUsage, resolveAgentConfig, type AgentConfig, type ModelUsage } from './agentConfig.js';
 import { evaluateSafeAction } from './policy.js';
 import { InboxStore } from './store.js';
-import { expectedAfter, matches, SandboxTarget } from './targets.js';
+import { expectedAfter, matchesTarget, SandboxTarget, targetSnapshot } from './targets.js';
 import { canonicalJson, genesisHash, hashStep, sha256 } from './trace.js';
 import { SandboxWorkspaceAdapter } from '../workspace/adapters.js';
 import { WorkspaceRegistry } from '../workspace/registry.js';
@@ -31,7 +31,9 @@ const meetFor = (mode: Mode, action: SafeAction, actual: Snapshot) =>
     ? googleMeetUrl(actual?.meet_url) : undefined;
 
 function verifiedAction(mode: Mode, action: SafeAction, actual: Snapshot, expected: Snapshot) {
-  return matches(actual, expected) && (mode === 'sandbox' || action.kind !== 'calendar' || action.playbook !== 'meeting_booking' ||
+  return matchesTarget(mode, action.kind, actual, expected) &&
+    (mode === 'sandbox' || !action.requireThread || !action.threadId || (actual?.delivery as Claim['delivery'])?.thread_id === action.threadId) &&
+    (mode === 'sandbox' || action.kind !== 'calendar' || action.playbook !== 'meeting_booking' ||
     Boolean(meetFor(mode, action, actual) && (!expected?.meet_url || actual?.meet_url === expected.meet_url)));
 }
 
@@ -42,6 +44,8 @@ interface EngineOptions {
   externalHalt?: () => boolean;
   onTrip?: (reason: string, runId: string) => Promise<unknown>;
   onRun?: (runId: string, controller: AbortController) => () => void;
+  mcpHasScope?: (mode: Mode, tokenId: string, scope: string) => boolean;
+  legacyAgentCanSend?: (mode: Mode, agentId: string) => boolean;
   live?: {
     target: (mode: Mode, guard: () => void, store: InboxStore) => InboxTarget;
     reader: (mode: Mode, search?: MailSearch, signal?: AbortSignal) => Promise<ReaderMessage[]>;
@@ -417,6 +421,7 @@ export class InboxEngine extends EventEmitter {
   private async missionAction(session: Session, action: SafeAction): Promise<MissionOutcome> {
     this.checkout(session);
     const { run } = session;
+    action = { ...action, after: targetSnapshot(run.mode, action.kind, action.after) };
     const base = { action: action.kind, target: action.target, playbook_id: action.playbook, source_msg_id: action.sourceId,
       thread_id: action.threadId };
     try {
@@ -571,12 +576,13 @@ export class InboxEngine extends EventEmitter {
     });
   }
 
-  submitActions(mode: Mode, actions: SafeAction[], batch = false, caller?: McpCaller) {
+  submitActions(mode: Mode, proposed: SafeAction[], batch = false, caller?: McpCaller) {
+    const actions = proposed.map((action) => ({ ...action, after: targetSnapshot(mode, action.kind, action.after) }));
     for (const action of actions) {
       this.requireMutationScope(mode, action.kind);
       this.requireSafePayload(mode, action);
     }
-    const outcomes: { decision: string; policy_rule_id: string; approval_id?: string }[] = [];
+    const outcomes: { decision: string; policy_rule_id: string; approval_id?: string; delivery?: Claim['delivery'] }[] = [];
     const handle = this.launch('mcp', mode, async (session) => {
       this.emitStep(session, 'PLAN', { source: 'mcp', count: actions.length, batch });
       if (batch) {
@@ -621,7 +627,13 @@ export class InboxEngine extends EventEmitter {
           outcomes.push({ ...outcome, approval_id: id });
         } else {
           outcomes.push(outcome);
-          if (verdict.decision === 'AUTONOMOUS') await this.apply(session, action, verdict.tier, verdict.ruleId);
+          if (verdict.decision === 'AUTONOMOUS') {
+            await this.apply(session, action, verdict.tier, verdict.ruleId);
+            if (action.kind === 'send') {
+              const claim = this.store.latestClaim(actionId(action, mode));
+              if (claim?.status === 'VERIFIED' && claim.delivery) outcomes[outcomes.length - 1].delivery = claim.delivery;
+            }
+          }
         }
       }
     }, caller);
@@ -681,7 +693,7 @@ export class InboxEngine extends EventEmitter {
     this.requireMutationScope(run.mode, action.kind);
     const target = this.target(run.mode);
     const id = actionId(action, run.mode);
-    const expected = expectedAfter(action, tier);
+    const expected = targetSnapshot(run.mode, action.kind, expectedAfter(action, tier));
     const existing = this.store.latestClaim(id);
     if (existing && existing.status !== 'ROLLED_BACK' && existing.status !== 'RETRYABLE') {
       if (existing.status === 'VERIFIED') {
@@ -692,6 +704,7 @@ export class InboxEngine extends EventEmitter {
         if (verifiedAction(run.mode, action, current, existing.after)) {
           existing.status = 'VERIFIED';
           existing.creationPending = false;
+          if (action.kind === 'send') existing.delivery = current?.delivery as Claim['delivery'];
           const meet = meetFor(run.mode, action, current);
           if (meet) existing.after = { ...existing.after, meet_url: meet };
           existing.traceId = this.emitStep(session, 'CHECK', { action_id: id, outcome: 'RECONCILED', actual: current }).id;
@@ -705,7 +718,7 @@ export class InboxEngine extends EventEmitter {
     }
     const before = await target.read(action);
     this.checkout(session);
-    if (action.expectedBefore !== undefined && !matches(before, action.expectedBefore)) {
+    if (action.expectedBefore !== undefined && !matchesTarget(run.mode, action.kind, before, action.expectedBefore)) {
       this.emitStep(session, 'CHECK', { action: action.kind, target: action.target, outcome: 'TARGET_CHANGED_SINCE_PLAN' });
       if (tier === 2) throw new Error('TARGET_CHANGED_SINCE_PLAN');
       return;
@@ -714,15 +727,22 @@ export class InboxEngine extends EventEmitter {
       this.emitStep(session, 'CHECK', { action: action.kind, target: action.target, outcome: 'ALREADY_CURRENT' });
       return;
     }
+    const approvalRun = run.trigger.startsWith('approval:') ? this.store.approval(run.trigger.slice(9))?.run_id : undefined;
+    const origin = approvalRun ? this.store.run(approvalRun) ?? run : run;
+    const outboundActor = origin.trigger.startsWith('agent:') ? origin.trigger : origin.mcp_caller?.token_id ?? action.originTokenId ?? run.mode;
     const key = existing ? sha256(id + '\0' + run.id) : id;
     const entry: Claim = {
       id: key, dedupeKey: id, runId: run.id, mode: run.mode, kind: action.kind, target: action.target,
+      ...(action.kind === 'send' ? { outboundActor, outboundAt: Date.now() } : {}),
       before, after: expected, tier, ruleId, plan: action.kind === 'handoff' || (action.kind === 'send' || action.kind === 'draft') && run.mode !== 'sandbox'
         ? { ...action, after: expected } : action, status: 'CLAIMED', providerId: null, traceId: null,
     };
     try {
       if (!this.store.claim(entry).created) return;
     } catch (error) {
+      if (['OUTBOUND_HOURLY_LIMIT', 'OUTBOUND_THREAD_COOLDOWN'].includes(errorCode(error))) {
+        this.emitStep(session, 'POLICY', { decision: 'BLOCKED', rule_id: errorCode(error), thread_id: action.threadId, source_msg_id: action.sourceId });
+      }
       if (errorCode(error) === 'INBOX_BUDGET_EXCEEDED') await this.trip(session, 'INBOX_BUDGET_EXCEEDED');
       throw error;
     }
@@ -751,6 +771,7 @@ export class InboxEngine extends EventEmitter {
       const meet = meetFor(run.mode, action, result);
       if (meet) entry.after = { ...entry.after, meet_url: meet };
       entry.status = 'VERIFIED';
+      if (action.kind === 'send') entry.delivery = result?.delivery as Claim['delivery'];
       entry.creationPending = false;
       entry.traceId = this.emitStep(session, 'CHECK', { action_id: entry.id, outcome: 'VERIFIED', actual: result, thread_id: action.threadId,
         action: action.kind, playbook_ids: [action.playbook, ...action.relatedPlaybooks ?? []] }).id;
@@ -848,10 +869,19 @@ export class InboxEngine extends EventEmitter {
       this.emit('state', { approval: id });
       return null;
     }
-    const action = { ...row.proposed_action };
+    const action = { ...row.proposed_action, after: targetSnapshot(row.mode, row.proposed_action.kind, row.proposed_action.after) };
     if (delivery && action.playbook !== 'agent_reply') throw new Error('INVALID_APPROVAL_DELIVERY');
     if (action.playbook === 'agent_reply') action.kind = delivery === 'draft' ? 'draft' : 'send';
     this.requireMutationScope(row.mode, action.kind);
+    if (row.mode !== 'sandbox' && action.kind === 'send' && action.playbook === 'agent_reply') {
+      const trigger = this.store.run(row.run_id)?.trigger;
+      if ((action.originScopes && !action.originScopes.includes('mail:send')) ||
+          (action.originTokenId && !this.config.mcpHasScope?.(row.mode, action.originTokenId, 'mail:send')) ||
+          (!action.originScopes && !action.originTokenId && trigger?.startsWith('agent:') &&
+            !this.config.legacyAgentCanSend?.(row.mode, trigger.slice(6)))) {
+        throw new Error('MCP_SCOPE_REQUIRED');
+      }
+    }
     if (action.meetingOffer && edit && (edit.subject !== action.after?.subject || edit.text !== action.after?.text)) {
       throw new Error('MEETING_OFFER_EDIT_NOT_SUPPORTED');
     }
@@ -863,7 +893,7 @@ export class InboxEngine extends EventEmitter {
       if (action.notifyCalendarGuests && (start !== action.after.start || end !== action.after.end)) {
         throw new Error('CONFIRMED_MEETING_TIME_CANNOT_CHANGE');
       }
-      action.after = inboxCalendarSchema.parse({ ...action.after, start, end });
+      action.after = targetSnapshot(row.mode, action.kind, inboxCalendarSchema.parse({ ...action.after, start, end }));
       action.version = sha256(canonicalJson(action.after));
     }
     const verdict = evaluateSafeAction(action, this.store.policy(row.mode).policy);
@@ -926,14 +956,14 @@ export class InboxEngine extends EventEmitter {
         try {
           const current = await target.read(claim, claim.providerId);
           this.checkout(session);
-          if (!matches(current, claim.before)) {
-            if (!matches(current, claim.after) && !this.matchesUnfinishedCreation(claim, current)) throw new Error('TARGET_CHANGED_SINCE_RUN');
+          if (!matchesTarget(claim.mode, claim.kind, current, claim.before)) {
+            if (!matchesTarget(claim.mode, claim.kind, current, claim.after) && !this.matchesUnfinishedCreation(claim, current)) throw new Error('TARGET_CHANGED_SINCE_RUN');
             this.emitStep(session, 'ACT', { action_id: claim.id, restore: claim.before });
             await target.restore(claim, session.controller.signal);
             this.checkout(session);
           }
           const restored = await target.read(claim, claim.providerId);
-          if (!matches(restored, claim.before)) throw new Error('ROLLBACK_POST_CONDITION_FAILED');
+          if (!matchesTarget(claim.mode, claim.kind, restored, claim.before)) throw new Error('ROLLBACK_POST_CONDITION_FAILED');
           this.checkout(session);
           this.store.updateAction({ ...claim, status: 'ROLLED_BACK' });
           this.emitStep(session, 'CHECK', { action_id: claim.id, outcome: 'RESTORED', actual: restored });
@@ -1033,9 +1063,10 @@ export class InboxEngine extends EventEmitter {
               const meet = meetFor(row.mode, claim.plan, actual);
               meet_url ??= meet;
               this.store.updateAction({ ...claim, after: meet ? { ...claim.after, meet_url: meet } : claim.after,
+                ...(claim.kind === 'send' ? { delivery: actual?.delivery as Claim['delivery'] } : {}),
                 status: 'VERIFIED', traceId: step.id, creationPending: false });
               delivered++;
-            } else if (['calendar', 'mail', 'workspace'].includes(claim.kind) && !claim.creationPending && matches(actual, claim.before)) {
+            } else if (['calendar', 'mail', 'workspace'].includes(claim.kind) && !claim.creationPending && matchesTarget(row.mode, claim.kind, actual, claim.before)) {
               this.store.updateAction({ ...claim, status: 'RETRYABLE' });
               untouched++;
             }

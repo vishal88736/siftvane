@@ -31,7 +31,7 @@ export class CompositeTarget implements InboxTarget {
   }
 
   async dispatch(action: SafeAction, tier: Tier, before: Snapshot, id: string, signal: AbortSignal, onCreated?: (providerId: string) => void) {
-    if (action.kind !== 'workspace') return this.base.dispatch(action, tier, before, id, signal);
+    if (action.kind !== 'workspace') return this.base.dispatch(action, tier, before, id, signal, onCreated);
     const state = action.after as unknown as WorkspaceState;
     const owner = action.workspaceOwner;
     if (!owner) throw new Error('WORKSPACE_OWNER_REQUIRED');

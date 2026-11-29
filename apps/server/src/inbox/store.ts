@@ -286,6 +286,19 @@ export class InboxStore {
     return this.transaction(() => {
       const existing = this.action(action.id);
       if (existing) return { created: false, action: existing };
+      if (action.kind === 'send' && action.outboundActor && action.outboundAt !== undefined) {
+        const limit = Number(process.env.SIFTVANE_OUTBOUND_PER_HOUR ?? 20);
+        const count = this.sqlite.prepare(`SELECT count(*) AS n FROM inbox_actions WHERE mode=? AND kind='send'
+          AND json_extract(body,'$.outboundActor')=? AND json_extract(body,'$.outboundAt')>?`)
+          .get(action.mode, action.outboundActor, action.outboundAt - 3_600_000);
+        if (Number(count?.n) >= (Number.isSafeInteger(limit) && limit > 0 ? limit : 20)) throw new Error('OUTBOUND_HOURLY_LIMIT');
+        const { threadId, sourceId, sourceReceivedAt } = action.plan;
+        if (threadId && this.sqlite.prepare(`SELECT 1 FROM inbox_actions WHERE mode=? AND kind='send'
+          AND json_extract(body,'$.plan.threadId')=? AND (
+            json_extract(body,'$.plan.sourceId')=? OR
+            coalesce(json_extract(body,'$.plan.sourceReceivedAt'),'')>=?) LIMIT 1`)
+          .get(action.mode, threadId, sourceId, sourceReceivedAt ?? '')) throw new Error('OUTBOUND_THREAD_COOLDOWN');
+      }
       this.sqlite.prepare(`INSERT INTO inbox_actions
         SELECT ?,?,coalesce(max(ordinal),0)+1,?,?,?,?,? FROM inbox_actions WHERE run_id=?
       `).run(action.id, action.runId, action.mode, action.kind, action.target, action.status, JSON.stringify(action), action.runId);

@@ -94,6 +94,12 @@ export async function createSiftvaneApp(overrides?: {
     onTrip: (reason, runId) => killSwitchService.engage({ reason, runId, triggerMode: 'circuit_breaker' }),
     onRun: (id, controller) => killSwitchService.registerInFlight(id, 'ag_autonomous', controller),
     agent: overrides?.agent ?? resolveAgentConfig(),
+    mcpHasScope: (mode, tokenId, scope) => accounts.mcpHasScope(mode.slice(5), tokenId, scope),
+    legacyAgentCanSend: (mode, agentId) => {
+      const agent = platform.agent(agentId);
+      return agent?.inbox_id === mode.slice(5) &&
+        (agent.source_cli === 'web' || agent.workflow_plan.params.mcp_scopes?.includes('mail:send') === true);
+    },
     live: config.inboxLive ? {
       ready: (mode) => mode.startsWith('live:') && accounts.connection(mode.slice(5))?.status === 'active',
       modes: () => accounts.activeInboxIds().map((id) => `live:${id}` as const),

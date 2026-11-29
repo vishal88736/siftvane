@@ -85,7 +85,7 @@ export class WorkspaceOps {
       content = await this.adapter.readFile(id, maxFileBytes);
     } catch (error) {
       const code = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'READ_FAILED';
-      if (code === 'INBOX_HALTED' || code === 'GOOGLE_REAUTH_REQUIRED') throw error;
+      if (this.adapter.live || code === 'INBOX_HALTED' || code === 'GOOGLE_REAUTH_REQUIRED') throw error;
       this.readLog('drive', 'read_file', id.split('/').pop() ?? id, 'unreadable (' + code + '); skipped');
       return null;
     }

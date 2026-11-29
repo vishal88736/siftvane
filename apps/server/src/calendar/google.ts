@@ -29,6 +29,13 @@ export function googleMeetUrl(value: unknown) {
     /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test(url.pathname) ? url.origin + url.pathname : undefined;
 }
 
+export function googleEventTimes(event: Pick<InboxCalendarEvent, 'start' | 'end'>) {
+  const start = Math.floor(Date.parse(event.start) / 1000) * 1000;
+  const end = Math.floor(Date.parse(event.end) / 1000) * 1000;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new Error('INVALID_CALENDAR_TIME_RANGE');
+  return { start: new Date(start).toISOString(), end: new Date(end).toISOString() };
+}
+
 function fromGoogle(event: GoogleEvent): InboxCalendarEvent | null {
   if (event.status === 'cancelled' || !event.start?.dateTime || !event.end?.dateTime) return null;
   const tags = event.extendedProperties?.private ?? {};
@@ -129,7 +136,7 @@ export class GoogleCalendar implements CalendarAdapter {
 
   async write(id: string, before: Snapshot, after: Snapshot, signal: AbortSignal, notifyGuests = false) {
     const current = before as InboxCalendarEvent | null;
-    const target = after as InboxCalendarEvent | null;
+    const target = after ? { ...after as InboxCalendarEvent, ...googleEventTimes(after as InboxCalendarEvent) } : null;
     if (target && !current && !/^[a-v0-9]{5,1024}$/.test(id)) throw new Error('INVALID_GOOGLE_EVENT_ID');
     const suffix = (current ? '/' + encodeURIComponent(id) : '') + '?sendUpdates=' + (notifyGuests ? 'all' : 'none') +
       (current?.meet_url ? '&conferenceDataVersion=1' : '');
@@ -154,6 +161,7 @@ export class GoogleCalendar implements CalendarAdapter {
   /** Create and verify the conference before adding guests, so the initial invitation already has the link. */
   async inviteWithMeet(event: InboxCalendarEvent, signal: AbortSignal, onCreated?: (id: string) => void) {
     if (!/^[a-v0-9]{5,1024}$/.test(event.id)) throw new Error('INVALID_GOOGLE_EVENT_ID');
+    event = { ...event, ...googleEventTimes(event) };
     const requestId = 'siftvane-meet-' + event.id;
     const response = await this.request('?sendUpdates=none&conferenceDataVersion=1', {
       method: 'POST', signal, body: JSON.stringify({
@@ -163,40 +171,51 @@ export class GoogleCalendar implements CalendarAdapter {
       }),
     });
     if (!response.ok) throw new Error('CALENDAR_WRITE_' + response.status);
-    onCreated?.(event.id);
     const resource = '/' + encodeURIComponent(event.id);
-    let etag: string;
+    const readStage = async () => {
+      const read = await this.request(resource, { signal });
+      if (!read.ok) throw new Error('CALENDAR_READ_' + read.status);
+      return await read.json() as GoogleEvent;
+    };
+    let mayHaveInvited = false;
     try {
+      onCreated?.(event.id);
       let raw = await response.json() as GoogleEvent;
       for (let attempt = 0; !fromGoogle(raw)?.meet_url && attempt < 6; attempt++) {
         if (raw.conferenceData?.createRequest?.status?.statusCode === 'failure') throw new Error('GOOGLE_MEET_CREATION_FAILED');
         await delay(500 * (attempt + 1), undefined, { signal });
-        const read = await this.request(resource, { signal });
-        if (!read.ok) throw new Error('CALENDAR_READ_' + read.status);
-        raw = await read.json() as GoogleEvent;
+        raw = await readStage();
       }
       if (raw.conferenceData?.createRequest?.status?.statusCode === 'failure') throw new Error('GOOGLE_MEET_CREATION_FAILED');
-      const staged = this.stagedMeeting(raw, event, requestId);
-      if (!staged?.meet_url || !staged.etag) throw new Error('GOOGLE_MEET_LINK_UNAVAILABLE');
-      const availability = await this.availability(event.start, event.end, signal);
-      if (!isCalendarFree(event, availability.busy, event.id)) throw new Error('CALENDAR_COLLISION');
-      etag = staged.etag;
+      if (!this.stagedMeeting(raw, event, requestId)?.meet_url) throw new Error('GOOGLE_MEET_LINK_UNAVAILABLE');
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const availability = await this.availability(event.start, event.end, signal);
+        if (!isCalendarFree(event, availability.busy, event.id)) throw new Error('CALENDAR_COLLISION');
+        const staged = this.stagedMeeting(await readStage(), event, requestId);
+        if (!staged?.meet_url || !staged.etag) throw new Error('GOOGLE_MEET_LINK_UNAVAILABLE');
+        mayHaveInvited = true;
+        const invited = await this.request(resource + '?sendUpdates=all&conferenceDataVersion=1', {
+          method: 'PATCH', signal, headers: { 'If-Match': staged.etag },
+          body: JSON.stringify({ attendees: event.guests.map((email) => ({ email })) }),
+        });
+        if (invited.ok) return;
+        mayHaveInvited = invited.status === 408 || invited.status >= 500;
+        // A definite precondition rejection allows a fresh conflict check and a conditional retry.
+        if (invited.status !== 412 || attempt === 2) throw new Error('CALENDAR_WRITE_' + invited.status);
+      }
     } catch (error) {
-      // No invitations have been attempted. Remove only an unchanged staging event that this request created.
-      if (!signal.aborted) await this.discardMeetingStage(resource, event, requestId, signal).catch(() => undefined);
+      if (!mayHaveInvited && !signal.aborted) {
+        await this.discardMeetingStage(resource, event, requestId, signal).catch(() => undefined);
+      }
       throw error;
     }
-    const invited = await this.request(resource + '?sendUpdates=all&conferenceDataVersion=1', {
-      method: 'PATCH', signal, headers: { 'If-Match': etag },
-      body: JSON.stringify({ attendees: event.guests.map((email) => ({ email })) }),
-    });
-    if (!invited.ok) throw new Error('CALENDAR_WRITE_' + invited.status);
   }
 
   private stagedMeeting(raw: GoogleEvent, event: InboxCalendarEvent, requestId: string) {
     const current = this.normalize(raw);
     if (raw.extendedProperties?.private?.siftvaneMeetRequest === requestId && current?.id === event.id &&
-      current.title === event.title && current.start === event.start && current.end === event.end && !current.guests.length) return current;
+      current.title === event.title && current.start === event.start && current.end === event.end &&
+      current.kind === event.kind && current.flexible === event.flexible && !raw.attendees?.length) return current;
     return undefined;
   }
 

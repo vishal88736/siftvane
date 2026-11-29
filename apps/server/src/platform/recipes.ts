@@ -355,6 +355,11 @@ export class RecipeService {
     return row ? this.decode(row) : null;
   }
 
+  belongsToInbox(userId: string, inboxId: string, id: string) {
+    const recipe = this.recipe(id);
+    return recipe?.user_id === userId && recipe.inbox_id === inboxId;
+  }
+
   private owned(userId: string, id: string) {
     const recipe = this.recipe(id);
     if (!recipe || recipe.user_id !== userId || recipe.status === 'archived') throw new Error('RECIPE_NOT_AVAILABLE');

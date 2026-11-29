@@ -1,12 +1,12 @@
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { scanOutboundSecrets, scanPromptInjection, verificationNotice, type InboxCalendarEvent } from '@siftvane/shared';
+import { inboxCalendarSchema, scanOutboundSecrets, scanPromptInjection, verificationNotice, type InboxCalendarEvent } from '@siftvane/shared';
 import { calendarInstant, dayMs, isCalendarFree, localTimePattern, meetingTimeLabel, nextMeetingSlot } from '../calendar/scheduling.js';
 import { safeAttachmentBytes, stageWorkspaceAttachment } from '../inbox/attachmentWorkspace.js';
 import { readAttachments } from '../inbox/attachments.js';
 import type { SafeAction } from '../inbox/contracts.js';
-import { evaluateSafeAction } from '../inbox/policy.js';
+import { automatedSender, evaluateSafeAction } from '../inbox/policy.js';
 import { hasReplyContent } from '../inbox/replyContent.js';
 import type { InboxEngine, MissionContext, MissionOutcome } from '../inbox/engine.js';
 import { address, stripHtml } from '../inbox/reader.js';
@@ -14,7 +14,7 @@ import { canonicalJson, sha256 } from '../inbox/trace.js';
 import { sandboxClock, type ReaderMessage } from '../sandbox/seed.js';
 import { extractPhotoDetails } from '../workspace/photos.js';
 import { sanitizeCell, sanitizeText } from '../workspace/sanitize.js';
-import { describeStep, genericStepSchema, genericStepScopes, opService, type GenericStep, type RowKind } from './generic.js';
+import { describeStep, genericStepSchema, genericStepScopes, opService, unsupportedMailTemplate, type GenericStep, type RowKind } from './generic.js';
 import { callModel, llmReview } from './llmPlanner.js';
 import { emailsIn, workflowPlanSchema } from './planner.js';
 import type { AgentRecord, LogService, PlatformService } from './service.js';
@@ -22,7 +22,7 @@ import { verdictLabel, type WorkspaceOps } from './workspaceOps.js';
 
 export type Value = string | number;
 /** A row flowing between steps. `text` is the source the AI reads: email body (+ attachments), file text, or the sheet row. */
-export interface Row { fields: Record<string, Value>; message?: ReaderMessage; text?: string }
+export interface Row { fields: Record<string, Value>; message?: ReaderMessage; text?: string; hasThreadContext?: boolean }
 interface StepResult { rows: Row[]; text?: string; notes: string[] }
 
 /** Optional behaviour for saved recipes: a gate over the trigger rows and no model review. */
@@ -82,6 +82,7 @@ export const lookup = (row: Row, column: string): Value => {
 };
 /** A number when the whole value is a number or a money amount (symbol or currency code allowed); otherwise undefined. */
 export const asNumber = (value: string) => {
+  if (/^[+-]?0\d/.test(value.trim())) return undefined;
   const clean = value.trim().replace(/^(?:[$€£₹¥]|(?:USD|EUR|GBP|INR|JPY|AUD|CAD|Rs\.?)\s?)/i, '').replace(/\s?(?:USD|EUR|GBP|INR|JPY|AUD|CAD)$/i, '')
     .replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1');
   return /^-?\d{1,12}(?:\.\d{1,4})?$/.test(clean) ? Number(clean) : undefined;
@@ -92,13 +93,7 @@ export const money = (text: string) => /(-?[0-9]{1,9}(?:\.[0-9]{1,2})?)/.exec(te
 export const plainGreeting = (text: string) =>
   text.replace(/^(\s*)(?:hi|hello|dear|hey)\s+[^\s,]+@[^\s,]+\s*,/i, (_match, space: string) => space + 'Hi,');
 
-/** Senders that are machines (no human reads a reply): no-reply and notification addresses, or bulk mail headers. */
-export function automatedSender(from: string, headers?: Record<string, string>) {
-  const local = from.split('@')[0]?.toLowerCase() ?? '';
-  if (/^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|mailer-daemon|postmaster|bounces?|orders?|receipts?|alerts?|updates?|news(?:letter)?s?|marketing|automated|auto-?confirm|billing|invoices?|statements?)(?:[+._-].*)?$/.test(local)) return true;
-  const names = Object.keys(headers ?? {}).map((name) => name.toLowerCase());
-  return names.includes('list-unsubscribe') || /^(?:bulk|list|auto_reply)$/i.test(Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'precedence')?.[1] ?? '');
-}
+export { automatedSender } from '../inbox/policy.js';
 
 class PickerRequired extends Error { constructor(readonly uri: string) { super('PHOTOS_PICKER_SELECTION_REQUIRED'); } }
 class ReplyNeedsCalendar extends Error { constructor() { super('REPLY_NEEDS_CALENDAR'); } }
@@ -117,6 +112,7 @@ const replySchema = {
 export class ProgramExecutor {
   private readonly results = new Map<string, StepResult>();
   private readonly pending: string[] = [];
+  private readonly branchMatches = new Map<string, Row[]>();
   private summary = '';
   private readonly mailCursor: Record<string, number> = {};
   private incrementalMail = false;
@@ -127,11 +123,11 @@ export class ProgramExecutor {
 
   /** The model is used for understanding only in AI mode, and never inside saved recipes (which must run with zero model calls). */
   private get modelEnabled() {
-    return this.hooks.review !== false && this.engine.agent.mode === 'llm';
+    return this.hooks.review !== false && this.agent.workflow_plan.planner !== 'mcp-client' && this.engine.agent.mode === 'llm';
   }
 
   /** What the AI reads for a row: redacted email (subject, sender, body, attachment text), file text, or the row's own fields. */
-  private sourceText(row: Row, max = 1500) {
+  private sourceText(row: Row, max = row.hasThreadContext ? 12000 : 1500) {
     const message = row.message;
     const body = row.text ?? (message ? stripHtml(message.text) : '');
     const head = message ? `From: ${message.from}\nSubject: ${message.subject}\n` : '';
@@ -149,14 +145,14 @@ export class ProgramExecutor {
   }
 
   /** The AI keeps the rows matching a plain-language condition; null when no model is available (callers fall back). */
-  private async classifyRows(rows: Row[], condition: string): Promise<Row[] | null> {
+  private async classifyRows(rows: Row[], condition: string, allRows = false): Promise<Row[] | null> {
     if (!this.modelEnabled) return null;
     // Reply agents decide "would the owner answer this?" from the owner's behavior.md.
     const habits = /\b(?:repl\w*|respond\w*|answer\w*|write back|like (?:me|i do))\b/i.test(this.agent.goal_prompt + ' ' + condition)
       ? this.platform.behaviorProfile(this.agent.inbox_id).markdown.slice(0, 2500) : '';
     const kept: Row[] = [];
     const batchSize = this.engine.agent.provider === 'ollama' ? 4 : 10;
-    const total = this.incrementalMail ? rows.length : Math.min(rows.length, 60);
+    const total = allRows || this.incrementalMail ? rows.length : Math.min(rows.length, 60);
     for (let start = 0; start < total; start += batchSize) {
       const batch = rows.slice(start, Math.min(start + batchSize, total));
       const output = await this.askModel(['For each item decide whether it matches this condition: ' + JSON.stringify(condition) + '.',
@@ -223,7 +219,7 @@ export class ProgramExecutor {
         this.context.record('CHECK', { action: 'generate_reply', outcome: typeof reply === 'string' ? 'REPLY_INCOMPLETE' : 'REPLY_FORMAT_INVALID' });
         continue;
       }
-      if (meeting && !new RegExp('\\b' + meeting.minutes + '[\\s-]*(?:minutes?|mins?)\\b', 'i').test(clean)) continue;
+      if (meeting && (!clean.includes(meeting.label) || !new RegExp('\\b' + meeting.minutes + '[\\s-]*(?:minutes?|mins?)\\b', 'i').test(clean))) continue;
       return clean;
     }
     return null;
@@ -342,7 +338,7 @@ export class ProgramExecutor {
       }
       const confirmed = intent.status === 'confirmed' && canConfirm ? offer : undefined;
       const senderAutonomy = this.senderAutonomy(message);
-      const actionBase = { effectiveContact: recipient, sourceId: message.id, threadId: message.threadId,
+      const actionBase = { effectiveContact: recipient, sourceId: message.id, threadId: message.threadId, sourceReceivedAt: message.receivedAt,
         requestedTier: senderAutonomy ? 1 as const : 2 as const, senderAutonomy, confidence: 1 };
       const subject = sanitizeText(message.subject, 130).value.replace(/[\r\n\0]+/g, ' ').replace(/^(?:re:\s*)+/i, '').trim();
       let action: SafeAction;
@@ -368,9 +364,8 @@ export class ProgramExecutor {
         }
         const minutes = Math.round((Date.parse(slot.end) - Date.parse(slot.start)) / 60_000);
         const label = meetingTimeLabel(slot);
-        const fallback = `Hi,\n\nWould ${label} work for a ${minutes}-minute meeting? Please confirm whether that time works for you.\n\nThanks`;
-        const personalized = await this.writeReply(row, fallback, { label, minutes });
-        const text = personalized?.includes(label) ? personalized : fallback;
+        const text = await this.writeReply(row, '', { label, minutes });
+        if (!text?.includes(label)) throw new Error('MEETING_REPLY_UNAVAILABLE');
         const draft = { subject: 'Re: ' + (subject || 'Meeting'), text: plainGreeting(text) };
         action = { ...actionBase, playbook: 'meeting_offer', kind: 'send', target: 'meeting-offer-' + sha256(message.id).slice(0, 24),
           after: draft, version: message.id,
@@ -663,7 +658,10 @@ export class ProgramExecutor {
           if (!Number.isFinite(receivedAtMs)) return;
           scannedThrough = Math.max(scannedThrough ?? previous ?? initial, Math.floor(Math.min(now, receivedAtMs) / 1000));
         } : undefined;
-        const messages = (await this.engine.readMessages(this.context.mode, { ...step, keywords, limit, afterEpochSeconds, onMessageScanned }, this.context.signal))
+        const auditQuarantine = (messageId: string, threadId: string) => {
+        this.context.record('POLICY', { decision: 'BLOCKED', rule_id: 'MESSAGE_QUARANTINED', source_msg_id: messageId, thread_id: threadId });
+      };
+      const messages = (await this.engine.readMessages(this.context.mode, { ...step, keywords, limit, afterEpochSeconds, onMessageScanned, onQuarantined: auditQuarantine }, this.context.signal))
           .filter((message) => !message.contextOnly && !message.sent);
         for (const message of messages) onMessageScanned?.(Date.parse(message.receivedAt));
         if (scannedThrough !== undefined) this.mailCursor[step.id] = scannedThrough;
@@ -676,7 +674,7 @@ export class ProgramExecutor {
           if (step.subject_contains && !message.subject.toLowerCase().includes(step.subject_contains.toLowerCase())) continue;
           if (step.newer_than_days && Date.parse(message.receivedAt) < now - step.newer_than_days * 86_400_000) continue;
           if (this.hostile(message) || verificationNotice.test(message.subject + '\n' + message.text) ||
-              scanOutboundSecrets(message.text)) { quarantined++; continue; }
+              scanOutboundSecrets(message.text)) { auditQuarantine(message.id, message.threadId); quarantined++; continue; }
           let text = stripHtml(message.text);
           if (step.include_attachments) {
             try {
@@ -721,6 +719,82 @@ export class ProgramExecutor {
         this.log('gmail', 'mail_search', describeStep(step), `${matched.length} matching messages${semantic ? ' (chosen by the AI)' : ''}${quarantined ? `, ${quarantined} quarantined` : ''}`,
           undefined, 'READ_ONLY_SCOPED', matched.length === 1 ? matched[0].message : undefined);
         result = { rows: this.hooks.gate && step.id === this.hooks.triggerId ? await this.hooks.gate(matched) : matched, notes };
+        break;
+      }
+      case 'mail.read_thread': {
+        const threads = new Map<string, ReaderMessage[]>();
+        for (const row of this.rows(step.from).rows) {
+          const id = row.message?.threadId;
+          if (!id) throw new Error('MAIL_THREAD_REQUIRED');
+          let thread = threads.get(id);
+          if (!thread) {
+            await this.context.charge();
+            thread = await this.engine.readMessages(this.context.mode, { threadId: id, keywords: [], limit: 30 }, this.context.signal);
+            threads.set(id, thread);
+          }
+          const hostile = thread.find((message) => this.hostile(message) || scanOutboundSecrets(message.subject + '\n' + message.text) ||
+            verificationNotice.test(message.subject + '\n' + message.text));
+          if (hostile) {
+            this.context.record('POLICY', { decision: 'BLOCKED', rule_id: 'MESSAGE_QUARANTINED', source_msg_id: hostile.id, thread_id: id });
+            continue;
+          }
+          const recent = [...thread].sort((left, right) => Date.parse(right.receivedAt) - Date.parse(left.receivedAt));
+          result.rows.push({ ...row, hasThreadContext: true,
+            text: recent.map((message) => this.sourceText({ fields: {}, message })).join('\n\n').slice(0, 12000) });
+        }
+        break;
+      }
+      case 'branch': {
+        const input = this.rows(step.from).rows;
+        const cacheKey = JSON.stringify([step.from, step.condition]);
+        let matched = this.branchMatches.get(cacheKey);
+        if (!matched) {
+          const classified = await this.classifyRows(input, step.condition, true);
+          if (!classified) throw new Error('BRANCH_MODEL_UNAVAILABLE');
+          this.branchMatches.set(cacheKey, matched = classified);
+        }
+        const matches = new Set(matched);
+        result.rows = input.filter((row) => matches.has(row) === (step.when === 'match'));
+        break;
+      }
+      case 'calendar.check_availability': {
+        for (const row of step.from ? this.rows(step.from).rows : [undefined]) {
+          const start = new Date(this.render(step.start, row));
+          const end = new Date(this.render(step.end, row));
+          if (!Number.isFinite(start.getTime()) || !(end > start)) throw new Error('INVALID_CALENDAR_TIME_RANGE');
+          await this.context.charge();
+          const window = { start: start.toISOString(), end: end.toISOString() };
+          const availability = await this.engine.calendarAvailability(this.context.mode, window.start, window.end, this.context.signal);
+          result.rows.push({ ...row, fields: { ...row?.fields, ...window, time_zone: availability.timeZone,
+            available: isCalendarFree(window, availability.busy) ? 'yes' : 'no', busy_intervals: JSON.stringify(availability.busy) } });
+        }
+        this.log('calendar', 'check_availability', describeStep(step), `${result.rows.length} windows checked`);
+        break;
+      }
+      case 'calendar.create_event': case 'calendar.update_event': case 'calendar.delete_event': {
+        for (const row of step.from ? this.rows(step.from).rows : [undefined]) {
+          const targetId = 'event_id' in step ? this.render(step.event_id, row) : undefined;
+          if (targetId !== undefined && !/^[\w-]{1,180}$/.test(targetId)) throw new Error('INVALID_GOOGLE_EVENT_ID');
+          const before = targetId ? await this.context.read('calendar', targetId) : null;
+          if (targetId && !before) throw new Error('EVENT_NOT_AVAILABLE');
+          const event = step.op === 'calendar.delete_event' ? null : {
+            title: this.render(step.title, row), start: this.render(step.start, row), end: this.render(step.end, row),
+            guests: step.guests.map((guest) => guest.toLowerCase()).sort(), kind: step.kind, flexible: step.flexible,
+          };
+          if (event && (!(Date.parse(event.end) > Date.parse(event.start)) ||
+              event.guests.some((guest) => !emailsIn(this.agent.goal_prompt).includes(guest)))) throw new Error('INVALID_CALENDAR_CHANGE');
+          const version = sha256(canonicalJson({ targetId, event }));
+          const target = targetId ?? version.slice(0, 32);
+          const after = event ? inboxCalendarSchema.parse({ id: target, ...event }) : null;
+          const outcome = await this.context.execute({
+            kind: 'calendar', playbook: step.op, target, after, expectedBefore: before, version, requestedTier: 2,
+            externalGuests: Boolean(event?.guests.length || (before?.guests as string[] | undefined)?.length),
+            sourceId: row?.message?.id ?? 'agent:' + this.agent.id, threadId: row?.message?.threadId, confidence: 1,
+          });
+          if (outcome.approvalId) this.pending.push(outcome.approvalId);
+          this.log('calendar', step.op, target, outcome.reason, outcome, undefined, row?.message);
+          result.rows.push({ ...row, fields: { ...row?.fields, event_id: target, approval_id: outcome.approvalId ?? '' } });
+        }
         break;
       }
       case 'photos.extract': {
@@ -817,16 +891,15 @@ export class ProgramExecutor {
         let files: Row[] = step.from ? this.rows(step.from).rows.filter((row) => row.fields.kind === 'sheet').slice(0, 1) : [];
         if (step.title) {
           const found = await this.ops.findFiles(step.title, 'sheet', 10);
-          const exact = found.find((file) => file.name.toLowerCase() === step.title!.toLowerCase()) ?? found[0];
+          const exact = found.find((file) => file.name.toLowerCase() === step.title!.toLowerCase());
           files = exact ? [{ fields: { name: exact.name, file_id: exact.id } }] : [];
-          if (!exact) this.log('sheets', 'read_sheet', describeStep(step), 'No spreadsheet with that name was found', undefined, 'NOT_FOUND');
+          if (!exact) throw new Error('SPREADSHEET_NOT_FOUND');
         }
         for (const file of files) {
           const content = await this.ops.readFile(String(file.fields.file_id));
           // A tab name the model guessed ("Sheet1") falls back to the first tab.
-          const tab = content?.tabs?.find((item) => !step.tab || item.name.toLowerCase() === step.tab.toLowerCase()) ?? content?.tabs?.[0];
-          if (!tab) continue;
-          if (step.tab && tab.name.toLowerCase() !== step.tab.toLowerCase()) notes.push(`no tab "${step.tab}"; read "${tab.name}"`);
+          const tab = content?.tabs?.find((item) => !step.tab || item.name.toLowerCase() === step.tab.toLowerCase());
+          if (!tab) throw new Error('SHEET_TAB_NOT_FOUND');
           for (const [index, cells] of tab.rows.slice(0, step.limit).entries()) {
             const fields: Record<string, Value> = { sheet: String(file.fields.name), row_number: index + 2 };
             tab.headers.forEach((header, column) => { if (key(header)) fields[key(header)] = cells[column] ?? ''; });
@@ -1007,7 +1080,7 @@ export class ProgramExecutor {
             continue;
           }
           const senderAutonomy = this.senderAutonomy(row.message!);
-          const action: SafeAction = { kind: senderAutonomy ? 'send' : 'draft', playbook: 'agent_reply', target, sourceId: row.message!.id, threadId: row.message!.threadId,
+          const action: SafeAction = { kind: senderAutonomy ? 'send' : 'draft', playbook: 'agent_reply', target, sourceId: row.message!.id, threadId: row.message!.threadId, sourceReceivedAt: row.message!.receivedAt,
             effectiveContact: to, version: senderAutonomy ? row.message!.id : sha256(canonicalJson({ subject, body: text, to })), after: { subject, text }, requestedTier: senderAutonomy ? 1 : 2, senderAutonomy,
             reason: 'AGENT_REPLY_APPROVAL', confidence: 1 };
           if (!this.hasWriteCapacity(action)) continue;
@@ -1019,6 +1092,7 @@ export class ProgramExecutor {
         break;
       }
       case 'mail.send': {
+        if (unsupportedMailTemplate(step.subject) || unsupportedMailTemplate(step.body)) throw new Error('UNSUPPORTED_MAIL_TEMPLATE');
         const source = step.from ? this.rows(step.from) : undefined;
         const reports = /\{\{\s*(?:summary|count|rows)\s*\}\}/i.test(step.body);
         if (reports && ((source && !source.rows.length) || (!source && !this.summary) || /: 0 item\(s\)/.test(this.summary))) {

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { mcpScopes, type GoogleAccounts, type GoogleCapability, type McpGrant } from '../auth/google.js';
 import type { McpCaller, Mode } from '../inbox/contracts.js';
 import type { InboxEngine } from '../inbox/engine.js';
-import { genericStepScopes } from '../platform/generic.js';
+import { genericProgramSchema, genericStepScopes, type GenericStep } from '../platform/generic.js';
 import { recipeComputedSchema, recipeRuleSchema } from '../platform/recipes.js';
 import { detectSourceCli, type MissionRunner } from '../platform/runner.js';
 import { services, type PlatformService, type Service } from '../platform/service.js';
@@ -19,6 +19,14 @@ const title = z.string().trim().min(1).max(120).regex(/^[^/\\\0\r\n]+$/);
 const cell = z.union([z.string().max(500), z.number().finite()]);
 const capability: Record<Service, GoogleCapability> = {
   gmail: 'mail:read', calendar: 'calendar:write', drive: 'drive:write', docs: 'docs:write', sheets: 'sheets:write', photos: 'photos:read',
+};
+const stepCapability: Partial<Record<GenericStep['op'], GoogleCapability>> = {
+  'mail.read_thread': 'mail:read', 'calendar.check_availability': 'calendar:read',
+  'calendar.create_event': 'calendar:write', 'calendar.update_event': 'calendar:write', 'calendar.delete_event': 'calendar:write',
+  'mail.search': 'mail:read', 'mail.send': 'mail:write', 'mail.label': 'mail:write', 'calendar.reminders': 'calendar:write',
+  'drive.find': 'drive:read', 'drive.read': 'drive:read', 'sheets.read': 'drive:read', 'drive.folder': 'drive:write',
+  'drive.save_attachments': 'drive:write', 'drive.save_text': 'drive:write', 'sheets.append': 'sheets:write',
+  'sheets.upsert': 'sheets:write', 'docs.write': 'docs:write', 'photos.extract': 'photos:read',
 };
 
 /**
@@ -61,11 +69,11 @@ export function registerPlatformTools(server: McpServer, args: {
   };
 
   server.tool('provision_and_run_agent',
-    'Zero-setup entry point: turn any natural-language request into a persistent Siftvane agent across Gmail, Calendar, Drive, Docs, Sheets, and Photos. ' +
-    'Siftvane compiles a validated plan, creates the agent, switches the user to it, and starts it in the backend under the policy engine, ' +
-    'Tier 2 approval gate, and kill switch. Returns the agent id, plan summary, and dashboard URL. Agents that reply to people ' +
-    'use the business profile (get_business_profile / set_business_profile) for product facts, so there is no need to ask the user for them first.', {
+    'Create a persistent Siftvane agent. Use your model to turn the user instruction into a program of registered operations and supply it. ' +
+    'The validated program can run on a schedule without a model on the server. For a decision that needs reasoning on each turn, call the individual MCP tools directly. ' +
+    'Submitting only a user instruction uses the optional server-side planner. All execution remains subject to scopes, approvals, and the kill switch.', {
       user_instruction: z.string().trim().min(4).max(4000),
+      program: genericProgramSchema.optional().describe('Steps composed by the connected AI client. Each from refers to an earlier step id. Supply only the requested operations.'),
       agent_name: z.string().trim().max(80).optional(),
       services: z.array(z.enum(services)).max(6).optional(),
       schedule_mode: z.enum(['one_shot', 'continuous', 'daily', 'weekly']).optional(),
@@ -77,11 +85,12 @@ export function registerPlatformTools(server: McpServer, args: {
     }, (input) => workflow('provision_and_run_agent', 'agent:manage', async () => {
       const result = await missions.provision({
         userId: grant.userId, inboxId: grant.inboxId, instruction: input.user_instruction, agentName: input.agent_name, services: input.services,
+        clientProgram: input.program, originTokenId: grant.tokenId,
         scheduleMode: input.schedule_mode, autonomyMode: input.autonomy_mode, intervalSeconds: input.interval_seconds, autoSwitch: input.auto_switch,
         sourceCli: detectSourceCli(client(), input.source_cli), switchedBy: 'cli_auto',
         authorize: (compiled, needed) => {
           // The backend agent can never exceed what this token itself may do.
-          requireToken([
+          if (!input.program) requireToken([
             ...(needed.some((service) => ['drive', 'docs', 'sheets'].includes(service)) ? ['workspace:write'] : []),
             ...(needed.includes('photos') ? ['photos:read'] : []), ...(needed.includes('gmail') ? ['mail:read'] : []),
             ...(needed.includes('calendar') ? ['calendar:propose'] : []),
@@ -94,7 +103,12 @@ export function registerPlatformTools(server: McpServer, args: {
             }
             compiled.plan.params.mcp_scopes = mcpScopes.filter((scope) => grant.scopes.includes(scope));
           }
-          requireLive(needed);
+          if (input.program && program) {
+            if (mode !== 'sandbox') for (const step of program) {
+              const required = stepCapability[step.op];
+              if (required) accounts.requireScope(grant.inboxId, required);
+            }
+          } else requireLive(needed);
         },
       });
       if (!input.wait_seconds) return result;
@@ -119,19 +133,21 @@ export function registerPlatformTools(server: McpServer, args: {
   server.tool('switch_active_agent', "Switch the user's active Siftvane agent and record the switch in the audited timeline.", {
     agent_id: z.string().uuid(), reason: z.string().trim().max(300).optional(),
   }, ({ agent_id, reason }) => workflow('switch_active_agent', 'agent:manage', async () =>
-    platform.switchAgent(grant.userId, agent_id, 'cli_manual', reason || 'Switched from a CLI agent')));
+    platform.switchAgent(grant.userId, scopedAgent(agent_id).id, 'cli_manual', reason || 'Switched from a CLI agent')));
 
   server.tool('list_user_agents_and_logs', "Inspect the user's agents, switch history, created Drive/Docs/Sheets links, and step-by-step execution logs.", {
     agent_id: z.string().uuid().optional(), service: z.enum([...services, 'policy', 'system']).optional(), limit: z.number().int().min(1).max(200).default(50),
   }, ({ agent_id, service, limit }) => workflow('list_user_agents_and_logs', 'agent:manage', async () => {
-    if (agent_id) platform.ownedAgent(grant.userId, agent_id);
+    if (agent_id) scopedAgent(agent_id);
+    const activeId = platform.activeAgentId(grant.userId);
+    const active = activeId ? platform.agent(activeId) : null;
     return {
       user: platform.profile(grant.userId, grant.inboxId),
-      active_agent_id: platform.activeAgentId(grant.userId),
-      agents: platform.agents(grant.userId).map(({ workflow_plan, ...agent }) => ({ ...agent, plan: { template: workflow_plan.template, steps: workflow_plan.steps.length } })),
-      switch_history: platform.switches(grant.userId, 20),
-      artifacts: platform.artifacts(grant.userId, agent_id).map((row) => ({ ...artifactView(row.id), summary: row.summary, updated_at: row.updated_at })),
-      logs: platform.logs(grant.userId, { agentId: agent_id, service, limit }),
+      active_agent_id: active?.inbox_id === grant.inboxId ? active.id : null,
+      agents: platform.agents(grant.userId).filter((agent) => agent.inbox_id === grant.inboxId).map(({ workflow_plan, ...agent }) => ({ ...agent, plan: { template: workflow_plan.template, steps: workflow_plan.steps.length } })),
+      switch_history: platform.switches(grant.userId, 20, grant.inboxId),
+      artifacts: platform.artifacts(grant.userId, agent_id).filter((row) => row.inbox_id === grant.inboxId).map((row) => ({ ...artifactView(row.id), summary: row.summary, updated_at: row.updated_at })),
+      logs: platform.logs(grant.userId, { agentId: agent_id, inboxId: grant.inboxId, service, limit }),
     };
   }));
 
@@ -183,7 +199,7 @@ export function registerPlatformTools(server: McpServer, args: {
     authorizeSchedule(agent, input.autonomy_mode ?? agent.autonomy_mode);
     return auditLifecycle('update_agent_schedule', missions.updateAgentSchedule(agent, input.schedule_mode, input.interval_seconds, input.autonomy_mode));
   }));
-  server.tool('get_run_trace', 'Inspect the ordered trace, verification, and model usage for a run in this inbox.', {
+  server.tool('get_run_trace', 'Inspect the ordered trace, model usage, and approval status for a run in this inbox. For a queued send, use the original run ID to check its status and get any verified Gmail delivery IDs.', {
     run_id: z.string().uuid(),
   }, ({ run_id }) => workflow('get_run_trace', 'agent:manage', async () => {
     const run = inbox.store.run(run_id);
@@ -195,7 +211,11 @@ export function registerPlatformTools(server: McpServer, args: {
     if (typeof agentId === 'string' && platform.ownedAgent(grant.userId, agentId).inbox_id !== grant.inboxId) {
       throw new Error('RUN_NOT_AVAILABLE');
     }
-    return { run, ...trace };
+    const approvals = inbox.store.approvals(mode, run_id).map((approval) => ({
+      approval_id: approval.approval_id, status: approval.status,
+      deliveries: inbox.store.approvalClaims(approval).flatMap((claim) => claim.status === 'VERIFIED' && claim.delivery ? [claim.delivery] : []),
+    }));
+    return { run, ...trace, approvals };
   }, { run_id }));
 
   const direct = <T>(tool: string, scope: string, needed: Service[], work: Parameters<MissionRunner['direct']>[2], sourceCli?: string) =>
@@ -262,6 +282,15 @@ export function registerPlatformTools(server: McpServer, args: {
     return { ...result, spreadsheet: artifactView(platform.registry.get(grant.inboxId, result.key)?.id) };
   }));
 
+  server.tool('sheets_upsert_rows', 'Update or append rows in an existing tab by a key column.', {
+    title, sheet_name: segment, key_column: z.string().trim().min(1).max(60),
+    columns: z.array(z.string().trim().min(1).max(60)).min(1).max(26),
+    rows: z.array(z.array(cell).max(26)).min(1).max(200),
+  }, (input) => direct('sheets_upsert_rows', 'workspace:write', ['sheets'], async (ops) => {
+    const result = await ops.upsertRows(input.title, input.sheet_name, input.key_column, input.columns, input.rows);
+    return { ...result, spreadsheet: artifactView(result.artifactId) };
+  }));
+
   server.tool('sheets_update_cells', 'Update a rectangular A1 range in one sheet tab, for example totals, status columns, or winner flags.', {
     title, sheet_name: segment, range: z.string().regex(/^[A-Za-z]{1,3}\d{1,4}(?::[A-Za-z]{1,3}\d{1,4})?$/), values: z.array(z.array(cell).max(26)).min(1).max(100),
   }, (input) => direct('sheets_update_cells', 'workspace:write', ['sheets'], async (ops) => {
@@ -281,6 +310,7 @@ export function registerPlatformTools(server: McpServer, args: {
   /* ------------------------- Saved recipes ("muscle memory"): learned once, replayed with no model call ------------------------- */
   const recipes = missions.recipes;
   const ownRecipe = (id: string) => {
+    if (!recipes.belongsToInbox(grant.userId, grant.inboxId, id)) throw new Error('RECIPE_NOT_AVAILABLE');
     const detail = recipes.detail(grant.userId, id);
     if (detail.recipe.mode !== (mode === 'sandbox' ? 'sandbox' : 'live')) throw new Error('RECIPE_NOT_AVAILABLE');
     return detail;
@@ -298,11 +328,12 @@ export function registerPlatformTools(server: McpServer, args: {
     'a recipe by code (no model): each argument is traced to the email, an earlier step, a fixed value, or a formula, and anything unproven becomes an ' +
     'open question. Matching emails then run with zero model calls under the same policy gates.', {
     agent_id: z.string().uuid(), name: z.string().trim().max(80).optional(),
-  }, ({ agent_id, name }) => workflow('learn_recipe', 'agent:manage', async () => brief(await recipes.learn(grant.userId, agent_id, name))));
+  }, ({ agent_id, name }) => workflow('learn_recipe', 'agent:manage', async () => brief(await recipes.learn(grant.userId, scopedAgent(agent_id).id, name))));
 
   server.tool('list_recipes', 'List saved recipes with their trigger, steps, rules, open questions, backtest, and token/time savings versus the agent.', {},
     () => workflow('list_recipes', 'agent:manage', async () => ({
-      recipes: recipes.list(grant.userId).map(brief), learnable_agents: recipes.learnable(grant.userId),
+      recipes: recipes.list(grant.userId).filter((recipe) => recipes.belongsToInbox(grant.userId, grant.inboxId, recipe.id)).map(brief),
+      learnable_agents: recipes.learnable(grant.userId).filter((entry) => platform.agent(entry.agent_id)?.inbox_id === grant.inboxId),
     })));
 
   server.tool('update_recipe', 'Set a recipe\'s rules (for example amount > 100 → approve), formulas (refund = amount * 0.5), or answers to open ' +
@@ -325,7 +356,8 @@ export function registerPlatformTools(server: McpServer, args: {
   server.tool('set_recipe_enabled', 'Switch a recipe on (it then checks new mail on its schedule) or off. Switching on requires answered questions and a current backtest.', {
     recipe_id: z.string().uuid(), enabled: z.boolean(),
   }, ({ recipe_id, enabled }) => workflow('set_recipe_enabled', 'agent:manage', async () => {
-    ownRecipe(recipe_id);
+    const { recipe } = ownRecipe(recipe_id);
+    if (enabled) requireToken(recipe.required_scopes);
     return brief(recipes.setEnabled(grant.userId, recipe_id, enabled));
   }));
 

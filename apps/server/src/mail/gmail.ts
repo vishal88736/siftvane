@@ -105,6 +105,9 @@ function parseGmailMessage(raw: GmailRawMessage): EphemeralEmail {
     replyTo: getHeader('Reply-To') || undefined,
     internetId: getHeader('Message-ID').match(/<[^<> ]+>/)?.[0],
     references: (getHeader('References') + ' ' + getHeader('In-Reply-To')).match(/<[^<> ]+>/g) ?? [],
+    headers: Object.fromEntries(headers.filter(({ name }) =>
+      ['list-unsubscribe', 'precedence', 'auto-submitted', 'reply-to'].includes(name.toLowerCase())).map(({ name, value }) =>
+      [name.toLowerCase(), value])),
     automated: /^true$/i.test(getHeader('X-Agent-Automated')),
     verifiedSender: Boolean(sender && auth?.startsWith('mx.google.com;') && dmarcDomain === sender),
     labels: raw.labelIds ?? [],
@@ -139,6 +142,7 @@ export class GmailLiveAdapter implements MailboxAdapter {
     const signals = [...forged, ...rule.signals, ...(mismatch ? ['SENDER_REPLY_TO_MISMATCH'] : [])];
     return {
       ...message, subject: redact(message.subject), body: redact(message.body), snippet: redact(message.body).slice(0, 140),
+      headers: Object.fromEntries(Object.entries(message.headers ?? {}).map(([name, value]) => [name, redact(value)])),
       from: redact(message.from), to: message.to.map(redact), replyTo: message.replyTo ? redact(message.replyTo) : undefined,
       attachmentNames: message.attachmentNames?.map(redact),
       html: message.html ? redact(message.html) : undefined, trust_level: 'untrusted_external' as const,
@@ -257,8 +261,11 @@ export class GmailLiveAdapter implements MailboxAdapter {
         const raw = await this.gmailFetch<GmailRawMessage>(`/messages/${encodeURIComponent(id)}?format=full`, { signal });
         const email = this.normalize(raw);
         search.onMessageScanned?.(Date.parse(email.date));
-        if (email.quarantined || email.labels.some((name) => ['SENT', 'DRAFT', 'SPAM', 'TRASH'].includes(name)) ||
-            verificationNotice.test(email.subject + '\n' + email.body) || scanOutboundSecrets(email.body)) continue;
+        if (email.quarantined || verificationNotice.test(email.subject + '\n' + email.body) || scanOutboundSecrets(email.body)) {
+          search.onQuarantined?.(email.id, email.threadId);
+          continue;
+        }
+        if (email.labels.some((name) => ['SENT', 'DRAFT', 'SPAM', 'TRASH'].includes(name))) continue;
         if (search.from_contains && !email.from.toLowerCase().includes(search.from_contains.toLowerCase())) continue;
         if (search.subject_contains && !email.subject.toLowerCase().includes(search.subject_contains.toLowerCase())) continue;
         if (attachmentParts(raw.payload).length) {

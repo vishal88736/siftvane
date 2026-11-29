@@ -43,7 +43,14 @@ export interface SafeAction {
   effectiveContact?: string;
   bodyOnlyRecipient?: boolean;
   threadId?: string;
+  requireThread?: boolean;
+  automatedSource?: boolean;
+  originTokenId?: string;
+  originScopes?: string[];
+  sourceReceivedAt?: string;
 }
+
+export type MailDelivery = { message_id: string; thread_id: string };
 
 export interface PolicyVerdict {
   decision: Decision;
@@ -65,6 +72,9 @@ export interface Claim {
   ruleId: string;
   status: 'CLAIMED' | 'APPLIED' | 'VERIFIED' | 'RETRYABLE' | 'REVIEW_REQUIRED' | 'ROLLED_BACK' | 'ROLLBACK_PENDING';
   providerId: string | null;
+  delivery?: MailDelivery;
+  outboundActor?: string;
+  outboundAt?: number;
   dedupeKey?: string;
   creationPending?: boolean;
   traceId: string | null;
@@ -74,6 +84,7 @@ export interface MailSearch {
   keywords: string[];
   threadId?: string;
   afterEpochSeconds?: number;
+  onQuarantined?: (messageId: string, threadId: string) => void;
   onMessageScanned?: (receivedAtMs: number) => void;
   from_contains?: string;
   subject_contains?: string;

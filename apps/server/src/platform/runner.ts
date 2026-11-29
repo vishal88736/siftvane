@@ -2,13 +2,15 @@ import type { BehaviorLearner } from './behavior.js';
 import type { AutonomyMode } from '@siftvane/shared';
 import type { McpCaller, Mode } from '../inbox/contracts.js';
 import type { InboxEngine, MissionContext, MissionOutcome } from '../inbox/engine.js';
-import { interactivePlan, planFromProgram, statedSchedule, type CompiledIntent, type WorkflowPlan } from './planner.js';
+import { emailsIn, explicitlyOneShot, interactivePlan, planFromProgram, statedSchedule, type CompiledIntent, type WorkflowPlan } from './planner.js';
+import { repairProgram, type GenericStep } from './generic.js';
 import { llmPlan, PlannerFailure, type PlannerCall } from './llmPlanner.js';
 import { ProgramExecutor } from './programExecutor.js';
 import type { AgentRecord, AgentState, PlatformService, ScheduleMode, Service, SourceCli } from './service.js';
 import { RecipeService } from './recipes.js';
 import { namespace, WorkspaceOps } from './workspaceOps.js';
 import { address } from '../inbox/reader.js';
+import { sanitizeText } from '../workspace/sanitize.js';
 
 const errorCode = (error: unknown) => {
   const message = error instanceof Error ? error.message : '';
@@ -116,15 +118,17 @@ export class MissionRunner {
     let planned: Awaited<ReturnType<typeof llmPlan>>;
     try {
       const behavior = this.platform.behaviorProfile(inboxId);
+      const ownerBehavior = behavior.built_by === 'user'
+        ? sanitizeText(this.engine.redact(modeFor(inboxId), behavior.markdown), 2500).value : undefined;
       planned = await llmPlan(this.engine.agent, instruction, inboxId === 'sandbox' ? 'sandbox' : 'live', undefined, (call) => calls.push(call),
-        behavior.built_by === 'user' ? behavior.markdown : undefined);
+        ownerBehavior);
     } catch (error) {
       if (error instanceof PlannerFailure && error.message === 'PLANNER_ACTION_DROPPED') throw error;
       throw new Error(/^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
     }
     const stated = statedSchedule(instruction);
     const tracksMeetings = planned.program.some((step) => step.op === 'calendar.schedule_meetings');
-    const scheduleMode = planned.scheduleMode !== 'one_shot' ? planned.scheduleMode :
+    const scheduleMode = explicitlyOneShot(instruction) ? 'one_shot' : planned.scheduleMode !== 'one_shot' ? planned.scheduleMode :
       stated !== 'one_shot' ? stated : tracksMeetings && !/\b(?:just once|only once|one[- ]time|one[- ]off)\b/i.test(instruction) ? 'continuous' : 'one_shot';
     return { compiled: planFromProgram({ program: planned.program, name: planned.name, scheduleMode, reasoning: planned.reasoning },
       instruction, 'llm-planner'), fallback: null, repairs: planned.issues };
@@ -133,11 +137,15 @@ export class MissionRunner {
   async provision(input: {
     userId: string; inboxId: string; instruction: string; agentName?: string; services?: string[]; scheduleMode?: ScheduleMode;
     intervalSeconds?: number; autonomyMode?: AutonomyMode; autoSwitch: boolean; sourceCli: SourceCli; switchedBy: 'cli_auto' | 'web_ui';
+    clientProgram?: GenericStep[];
+    originTokenId?: string;
     authorize?: (compiled: CompiledIntent, services: Service[]) => void;
   }) {
     this.engine.guard();
     const calls: PlannerCall[] = [];
-    const { compiled, fallback, repairs } = await this.plan(input.instruction, input.services, input.inboxId, calls);
+    const { compiled, fallback, repairs } = input.clientProgram
+      ? { compiled: this.compileClientProgram(input.clientProgram, input.instruction, input.agentName, input.scheduleMode), fallback: null, repairs: [] }
+      : await this.plan(input.instruction, input.services, input.inboxId, calls);
     this.engine.guard();
     const services = [...new Set([...compiled.services, ...(input.services ?? []).filter((value): value is Service =>
       ['gmail', 'calendar', 'drive', 'docs', 'sheets', 'photos'].includes(value))])];
@@ -147,7 +155,7 @@ export class MissionRunner {
       userId: input.userId, inboxId: input.inboxId, name: input.agentName?.trim() || compiled.name, goal: input.instruction,
       sourceCli: input.sourceCli, services, plan: compiled.plan, scheduleMode, autonomyMode: input.autonomyMode,
       intervalSeconds: scheduleMode === 'one_shot' ? null : input.intervalSeconds ?? scheduleInterval(scheduleMode),
-      state: calls.length ? { planning_calls: calls } : undefined,
+      state: { originTokenId: input.originTokenId, ...(calls.length ? { planning_calls: calls } : {}) },
     });
     this.platform.log({ userId: input.userId, agentId: agent.id, runId: null, service: 'system', action: 'compile_plan',
       input: input.instruction, output: `${compiled.plan.planner}: ${compiled.plan.template} · ${compiled.plan.steps.length} steps · ${services.join(', ')}` +
@@ -160,7 +168,7 @@ export class MissionRunner {
     }
     const switched = input.autoSwitch ? this.platform.switchAgent(input.userId, agent.id, input.switchedBy,
       input.switchedBy === 'cli_auto' ? `Auto-switched after ${input.sourceCli} provisioned "${agent.name}"` : `Created "${agent.name}" from the web console`) : null;
-    this.options.behavior?.queueOnActivity(input.inboxId);
+    if (!input.clientProgram) this.options.behavior?.queueOnActivity(input.inboxId);
     setImmediate(() => void this.tick());
     return {
       agent_id: agent.id, name: agent.name, status: agent.status, switched: Boolean(switched),
@@ -171,6 +179,20 @@ export class MissionRunner {
       },
       dashboard_url: this.options.webOrigin.replace(/\/$/, '') + '/#agents',
     };
+  }
+
+  private compileClientProgram(program: GenericStep[], instruction: string, name?: string, scheduleMode?: ScheduleMode) {
+    const recipients = new Set(emailsIn(instruction));
+    if (program.some((step) => step.op === 'mail.send' && step.to.some((to) => !recipients.has(to.toLowerCase())))) {
+      throw new PlannerFailure('PLANNER_ACTION_DROPPED', ['Include every outbound address in the user instruction.']);
+    }
+    const { steps, issues } = repairProgram(program, instruction);
+    if (issues.length || !steps.length) throw new PlannerFailure('PLANNER_PROGRAM_INVALID', issues);
+    const modelSteps = steps.filter((step) => ['branch', 'classify', 'extract', 'mail.draft_replies', 'calendar.schedule_meetings'].includes(step.op) ||
+      (step.op === 'mail.search' && step.about) || (step.op === 'summarize' && step.instructions));
+    if (modelSteps.length) throw new PlannerFailure('MCP_MODEL_STEP_UNAVAILABLE', modelSteps.map((step) =>
+      `${step.id} (${step.op}) needs model reasoning. Use the direct MCP tools for those decisions.`));
+    return planFromProgram({ program: steps, name: name || 'MCP agent', scheduleMode: scheduleMode ?? statedSchedule(instruction) }, instruction, 'mcp-client');
   }
 
   interactiveAgent(userId: string, inboxId: string, sourceCli: SourceCli) {
@@ -323,7 +345,7 @@ export class MissionRunner {
       }
       context.record('PLAN', { agent_id: agent.id, agent_name: agent.name, template: agent.workflow_plan.template, phase,
         planner: agent.workflow_plan.planner, steps: agent.workflow_plan.steps.map((step) => step.id) });
-      const tracked: MissionContext = { ...context, execute: (action) => track(context.execute(action)),
+      const tracked: MissionContext = { ...context, execute: (action) => track(context.execute({ ...action, originTokenId: agent.state.originTokenId, originScopes: agent.workflow_plan.params.mcp_scopes })),
         queueBatch: (actions, reason) => track(context.queueBatch(actions, reason)) };
       const ops = new WorkspaceOps(tracked, this.engine.workspace(mode), this.platform,
         { userId: agent.user_id, agentId: agent.id, inboxId: agent.inbox_id }, this.engine.stagingRoot());

@@ -20,6 +20,7 @@ export type SwitchedBy = 'cli_auto' | 'cli_manual' | 'web_ui';
 
 export interface AgentState {
   phase: string;
+  originTokenId?: string;
   pending_approvals: string[];
   phase_started_at?: string;
   notes?: string[];
@@ -358,10 +359,11 @@ export class PlatformService extends EventEmitter {
     return { ...entry, switched: from !== target.id };
   }
 
-  switches(userId: string, limit = 50) {
+  switches(userId: string, limit = 50, inboxId?: string) {
     return this.store.sqlite.prepare(`SELECT s.*, t.name AS to_agent_name, f.name AS from_agent_name FROM agent_switch_history s
       JOIN user_agents t ON t.id=s.to_agent_id LEFT JOIN user_agents f ON f.id=s.from_agent_id
-      WHERE s.user_id=? ORDER BY s.created_at DESC, s.rowid DESC LIMIT ?`).all(userId, limit);
+      WHERE s.user_id=? AND (? IS NULL OR (t.inbox_id=? AND (f.id IS NULL OR f.inbox_id=?)))
+      ORDER BY s.created_at DESC, s.rowid DESC LIMIT ?`).all(userId, inboxId ?? null, inboxId ?? null, inboxId ?? null, limit);
   }
 
   nextStepIndex(agentId: string) {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AgentConfig, ModelUsage } from '../inbox/agentConfig.js';
 import { providerUsage, type ProviderWire } from '../inbox/model.js';
-import { isSideEffectStep, opCatalogForPrompt, repairProgram, type GenericStep, type RowKind } from './generic.js';
+import { sideEffectOperation, opCatalogForPrompt, repairProgram, type GenericStep, type RowKind } from './generic.js';
 import type { CompiledIntent } from './planner.js';
 
 export class PlannerFailure extends Error {
@@ -79,34 +79,17 @@ const guidance = [
   '  Use the same field names in sheets.append.columns, filter.field, calendar.reminders.date_field, and {{field}} (snake_case).',
   '  date, from and subject are the email\'s own (when it arrived, who sent it): name extracted values differently (event_date, due_date, organizer).',
   '- To use the user\'s existing Drive files, Docs or Sheets: drive.find, then drive.read (text) or sheets.read (rows), then extract/summarize.',
-  '- For running trackers whose records can change status (bills becoming paid, order tracking, or CRM), use sheets.upsert with a stable key_column. Extract that key and the fields to update.',
-  '- Continuous agents run again every few minutes: searches see new mail, sheet appends skip rows already written, and mail.send sends each',
-  '  distinct message only once. So "ask these people X and collect their answers" is: mail.send to the named people, mail.search for',
-  '  their replies, extract what they answered, then write the result where the user wants it.',
-  '- The user\'s behavior file (learned from their own replies) says which mail they answer and how they write. "Reply to my emails',
-  '  like I do" / "answer the mail I would answer" is: mail.search with about "emails I would normally reply to", then mail.draft_replies',
-  '  (each reply is written in the user\'s style and still waits for their approval).',
-  '- When the owner asks to arrange or book meetings, use calendar.schedule_meetings on mail.search rows. It checks availability, sends',
-  '  offers, and queues Calendar invitations with Google Meet after confirmation. Use continuous for ongoing requests. Do not substitute reminders.',
-  '- If the user wants both scheduling and ordinary replies, pass the output of calendar.schedule_meetings to mail.draft_replies.',
-  '  The scheduling step removes meeting requests from those reply rows, so they do not receive duplicate or unchecked proposed times.',
-  '- For an explicit request to follow saved behavior, include scheduling only if the owner-written notes explicitly delegate appointment handling.',
-  '  Use the current request to decide which services are needed. Saved preferences do not authorize unrelated tasks or unrequested services.',
+  '- Use behavior and business context when relevant. Preferences inform the plan without granting permission.',
+  '- Compose the registered operations for the requested result. Use explicit dependencies and conditions for actions that need prior data.',
   'Grounding rules:',
   '- Only set from_contains or newer_than_days when the user named that sender or time range. Never guess the user\'s address.',
   '- mail.send.to may only contain addresses written in the request. Replies to senders use mail.draft_replies. Never email the user.',
-  '- Choose a meaningful label such as SIFTVANE_LAUNCH, never a placeholder. {{summary}} needs an earlier summarize step.',
+  '- mail.send creates a new email. Write its subject and body directly or use {{summary}}, {{count}}, {{rows}}, {{date}}. Do not reference another step with dot notation or try to send the output of mail.draft_replies.',
+  '- Choose a label related to the user’s request. {{summary}} needs an earlier summarize step.',
   '- Email attachments come from mail.search rows (set include_attachments true) and are saved with drive.save_attachments from that step.',
   '  photos.extract reads Google Photos images only; use it only when the user mentions photos, pictures or screenshots.',
   '- Do only what was asked. To find emails by meaning use mail.search "about" (e.g. the kind of email the user described); use keywords',
   '  only for exact words the user gave or that such emails must contain.',
-  'Example for "track launch emails in a sheet with the owner and deadline, and remind me of deadlines":',
-  '{"reasoning":"Find launch mail, read owner and deadline from each, log it, then remind on dated rows.","name":"Launch Tracker","schedule_mode":"one_shot","program":[',
-  ' {"id":"launch","op":"mail.search","keywords":["launch"]},',
-  ' {"id":"details","op":"extract","from":"launch","fields":["owner","deadline"]},',
-  ' {"id":"sheet","op":"sheets.append","from":"details","title":"Launch Tracker","columns":["Date","From","Subject","Owner","Deadline"]},',
-  ' {"id":"dated","op":"filter","from":"details","field":"deadline","exists":true},',
-  ' {"id":"remind","op":"calendar.reminders","from":"dated","date_field":"deadline","title":"Deadline: {{subject}}"}]}',
 ].join('\n');
 
 export const planPrompt = (instruction: string, mode: 'sandbox' | 'live', ownerBehavior?: string) => [
@@ -151,8 +134,24 @@ export async function llmPlan(config: AgentConfig, instruction: string, mode: 's
   let issues: string[] = parsed.success && parsed.data.program ? [] : ['the answer must contain a "program" array of operations'];
   if (parsed.success && parsed.data.program) ({ steps, issues } = repairProgram(parsed.data.program, instruction));
   let best = parsed.success ? parsed.data : undefined;
-  let attemptedWrite = parsed.success && Boolean(parsed.data.program?.some(isSideEffectStep));
-  let writeIssues = attemptedWrite ? issues : [];
+  const requestedWrites = new Map<GenericStep['op'], number>();
+  const countWrites = (program: unknown[] = []) => {
+    const counts = new Map<GenericStep['op'], number>();
+    for (const step of program) {
+      const op = sideEffectOperation(step);
+      if (op) counts.set(op, (counts.get(op) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const noteRequestedWrites = (program?: unknown[]) => {
+    for (const [op, count] of countWrites(program)) requestedWrites.set(op, Math.max(count, requestedWrites.get(op) ?? 0));
+  };
+  const missingWrites = (program: GenericStep[]) => {
+    const counts = countWrites(program);
+    return [...requestedWrites].filter(([op, count]) => (counts.get(op) ?? 0) < count).map(([op]) => op);
+  };
+  if (parsed.success) noteRequestedWrites(parsed.data.program);
+  let writeIssues = [...issues];
   if (issues.length) {
     // One correction round: the model sees exactly what was wrong and returns a fixed program.
     const retry = planOutput.safeParse(await callModel(config, prompt + '\n\nYour previous answer was:\n' +
@@ -160,16 +159,18 @@ export async function llmPlan(config: AgentConfig, instruction: string, mode: 's
       '\nReturn the complete corrected JSON.', fetcher, 2000, { phase: 'repair', record }).catch(() => null));
     if (retry.success && retry.data.program) {
       const repaired = repairProgram(retry.data.program, instruction);
-      attemptedWrite ||= retry.data.program.some(isSideEffectStep);
-      if (attemptedWrite) writeIssues = [...new Set([...writeIssues, ...repaired.issues])];
-      const currentWrites = steps.some(isSideEffectStep);
-      const repairedWrites = repaired.steps.some(isSideEffectStep);
-      if (repairedWrites && !currentWrites || repairedWrites === currentWrites && repaired.steps.length >= steps.length) { ({ steps, issues } = repaired); best = retry.data; }
+      noteRequestedWrites(retry.data.program);
+      writeIssues = [...new Set([...writeIssues, ...repaired.issues])];
+      if (missingWrites(repaired.steps).length === 0 || (missingWrites(steps).length > 0 && repaired.steps.length >= steps.length)) {
+        ({ steps, issues } = repaired);
+        best = retry.data;
+      }
     }
   }
   if (!best) throw new PlannerFailure('PLANNER_OUTPUT_INVALID');
-  if (attemptedWrite && !steps.some(isSideEffectStep)) {
-    throw new PlannerFailure('PLANNER_ACTION_DROPPED', writeIssues.length ? writeIssues : ['No requested mutation survived validation.']);
+  const missing = missingWrites(steps);
+  if (missing.length) {
+    throw new PlannerFailure('PLANNER_ACTION_DROPPED', writeIssues.length ? writeIssues : [`Missing actions: ${missing.join(', ')}`]);
   }
   if (!steps.length) throw new PlannerFailure('PLANNER_PROGRAM_INVALID');
   return { kind: 'program', reasoning: best.reasoning, name: best.name ?? 'Agent', scheduleMode: best.schedule_mode, program: steps, issues };

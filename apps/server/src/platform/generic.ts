@@ -13,12 +13,25 @@ const segment = z.string().trim().min(1).max(60).regex(/^[^/\\\0\r\n]+$/);
 const folder = z.array(segment).min(1).max(4);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const template = z.string().max(1500);
+const calendarFields = { title: text(140), start: text(80), end: text(80),
+  guests: z.array(z.string().email()).max(5).default([]), kind: text(40).default('event'),
+  flexible: z.boolean().default(false) };
+
+export function unsupportedMailTemplate(value: string) {
+  return /\{\{|\}\}/.test(value.replace(/\{\{\s*(?:summary|count|rows|date)\s*\}\}/gi, ''));
+}
 
 export const genericStepSchema = z.discriminatedUnion('op', [
   z.object({ id, op: z.literal('mail.search'), keywords: z.array(z.string().trim().min(2).max(40)).max(6).default([]), about: z.string().trim().min(3).max(200).optional(),
     from_contains: z.string().trim().min(1).max(80).optional(), subject_contains: z.string().trim().min(1).max(80).optional(),
     newer_than_days: z.number().int().min(1).max(365).optional(),
     include_attachments: z.boolean().default(false), limit: z.number().int().min(1).max(50).default(25) }).strict(),
+  z.object({ id, op: z.literal('mail.read_thread'), from }).strict(),
+  z.object({ id, op: z.literal('calendar.check_availability'), from: from.optional(), start: text(80), end: text(80) }).strict(),
+  z.object({ id, op: z.literal('calendar.create_event'), from: from.optional(), ...calendarFields }).strict(),
+  z.object({ id, op: z.literal('calendar.update_event'), from: from.optional(), event_id: text(180), ...calendarFields }).strict(),
+  z.object({ id, op: z.literal('calendar.delete_event'), from: from.optional(), event_id: text(180) }).strict(),
+  z.object({ id, op: z.literal('branch'), from, condition: text(200), when: z.enum(['match', 'otherwise']) }).strict(),
   z.object({ id, op: z.literal('photos.extract'), category: z.enum(['RECEIPTS', 'DOCUMENTS', 'SCREENSHOTS']).default('RECEIPTS'),
     limit: z.number().int().min(1).max(20).default(10) }).strict(),
   z.object({ id, op: z.literal('filter'), from, field: z.string().trim().min(1).max(40), contains: z.string().trim().max(80).optional(),
@@ -65,6 +78,8 @@ export const genericProgramSchema = z.array(genericStepSchema).min(1).max(15).su
 });
 
 export const opService: Record<GenericStep['op'], 'gmail' | 'calendar' | 'drive' | 'docs' | 'sheets' | 'photos' | 'system'> = {
+  'mail.read_thread': 'gmail', 'calendar.check_availability': 'calendar', 'calendar.create_event': 'calendar',
+  'calendar.update_event': 'calendar', 'calendar.delete_event': 'calendar', branch: 'system',
   'mail.search': 'gmail', 'photos.extract': 'photos', filter: 'system', summarize: 'system', 'drive.folder': 'drive',
   'drive.save_attachments': 'drive', 'drive.save_text': 'drive', 'sheets.append': 'sheets', 'sheets.upsert': 'sheets', 'docs.write': 'docs',
   'calendar.reminders': 'calendar', 'calendar.schedule_meetings': 'calendar', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
@@ -75,6 +90,9 @@ export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number]
   switch (step.op) {
     case 'mail.search': return step.include_attachments ? ['mail:read', 'attachment:extract'] : ['mail:read'];
     case 'mail.send': return ['mail:read', 'mail:send'];
+    case 'mail.read_thread': return ['mail:read'];
+    case 'calendar.check_availability': case 'calendar.create_event': case 'calendar.update_event': case 'calendar.delete_event':
+      return ['calendar:propose'];
     case 'mail.draft_replies': return ['mail:read', 'mail:draft'];
     case 'mail.label': return ['mail:read', 'mail:label'];
     case 'photos.extract': return ['photos:read'];
@@ -84,13 +102,19 @@ export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number]
     case 'drive.folder': case 'drive.save_text': case 'sheets.append': case 'docs.write': return ['workspace:write'];
     case 'drive.find': case 'drive.read': case 'sheets.read': return ['workspace:read'];
     case 'sheets.upsert': return ['workspace:read', 'workspace:write'];
-    case 'filter': case 'summarize': case 'extract': case 'classify': return [];
+    case 'branch': case 'filter': case 'summarize': case 'extract': case 'classify': return [];
   }
 }
 
 export function describeStep(step: GenericStep): string {
   switch (step.op) {
     case 'mail.search': return `Search mail${step.about ? ` about "${step.about}"` : step.keywords.length ? ' for ' + step.keywords.join(', ') : ''}${step.from_contains ? ' from ' + step.from_contains : ''}`;
+    case 'mail.read_thread': return 'Read each matching Gmail thread';
+    case 'calendar.check_availability': return 'Read Calendar availability for a window';
+    case 'calendar.create_event': return 'Create a Calendar event';
+    case 'calendar.update_event': return 'Update a Calendar event';
+    case 'calendar.delete_event': return 'Delete a Calendar event';
+    case 'branch': return `Keep the ${step.when} branch for ${step.condition}`;
     case 'photos.extract': return `Read the text of ${step.category.toLowerCase()} photos`;
     case 'filter': return `Keep rows where ${step.field}${step.contains ? ' contains "' + step.contains + '"' : ' is present'}`;
     case 'summarize': return step.instructions ? `Summarize: ${step.instructions}` : 'Summarize the matching items';
@@ -119,6 +143,12 @@ export const opCatalogForPrompt = [
   'drive.find {query?, kind?: any|doc|sheet|pdf|text|folder|file, limit?} -> one row per file in the user\'s Drive (name, kind, modified, link)',
   'drive.read {from: a drive.find step} -> the same rows with each file\'s text loaded (Docs, PDFs, text files, Sheets as text)',
   'sheets.read {title? | from: a drive.find step, tab?, limit?} -> one row per spreadsheet row of the best-matching sheet, fields named after the header row (snake_case)',
+  'mail.read_thread {from: email rows} attaches screened thread context to each input row.',
+  'calendar.check_availability {from?, start, end} reads availability for two ISO instants. Its rows have start, end, time_zone, available (yes/no) and busy_intervals.',
+  'calendar.create_event {from?, title, start, end, guests?, kind?, flexible?} proposes a Calendar event; start/end are ISO instants.',
+  'calendar.update_event {from?, event_id, title, start, end, guests?, kind?, flexible?} proposes changes to one existing event.',
+  'calendar.delete_event {from?, event_id} proposes deleting one existing event.',
+  'branch {from, condition, when: match|otherwise} routes rows by model judgment. Use the same condition and input for complementary branches.',
   'photos.extract {category: RECEIPTS|DOCUMENTS|SCREENSHOTS, limit?} -> one row per photo (filename, date, and its text; use extract to pull fields)',
   'UNDERSTANDING (the AI reads each row\'s email/file/row text)',
   'extract {from, fields[], instructions?} -> adds the named fields to every row (whatever the request needs, named in the user\'s own words)',
@@ -145,6 +175,11 @@ const modeAliases: Record<string, 'append' | 'replace_section'> = {
 const opAliases: Record<string, GenericStep['op']> = Object.fromEntries((Object.keys(opService) as GenericStep['op'][])
   .flatMap((op) => [[op, op], [op.replace('.', '_'), op], [op.replace('.', ''), op]]));
 const allowedKeys: Record<GenericStep['op'], string[]> = {
+  'mail.read_thread': ['from'], branch: ['from', 'condition', 'when'],
+  'calendar.check_availability': ['from', 'start', 'end'],
+  'calendar.create_event': ['from', 'title', 'start', 'end', 'guests', 'kind', 'flexible'],
+  'calendar.update_event': ['from', 'event_id', 'title', 'start', 'end', 'guests', 'kind', 'flexible'],
+  'calendar.delete_event': ['from', 'event_id'],
   'mail.search': ['about', 'keywords', 'from_contains', 'subject_contains', 'newer_than_days', 'include_attachments', 'limit'], 'photos.extract': ['category', 'limit'],
   filter: ['from', 'field', 'contains', 'exists'], summarize: ['from', 'heading', 'instructions'],
   extract: ['from', 'fields', 'instructions'], classify: ['from', 'condition'], 'drive.find': ['query', 'kind', 'limit'], 'drive.read': ['from'],
@@ -160,23 +195,6 @@ const clamp = (value: unknown, min: number, max: number) => {
   return typeof number === 'number' && Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : undefined;
 };
 
-function requestedMailDays(text: string) {
-  const range = /\b(?:last|past)\s+(\d{1,3})\s+(days?|weeks?|months?)\b/.exec(text);
-  if (range) return clamp(Number(range[1]) * (range[2].startsWith('week') ? 7 : range[2].startsWith('month') ? 30 : 1), 1, 365);
-  if (/\b(?:this|past|last)\s+week\b/.test(text)) return 7;
-  if (/\b(?:this|past|last)\s+month\b/.test(text)) return 30;
-  return /\btoday\b/.test(text) ? 1 : undefined;
-}
-
-function requestedMailSubject(instruction: string) {
-  return /\bsubject\s+(?:(?:contains?|includes?|is)\s+)?"([^"]{1,80})"/i.exec(instruction)?.[1]?.trim() || undefined;
-}
-
-function requestedMailSender(instruction: string) {
-  const matches = [...instruction.matchAll(/\b(?:from|sent by)\s+(?:"([^"]{1,80})"|(@?[\w.+-]+(?:@[\w.-]+)?\.[a-z]{2,})\b)/gi)];
-  if (matches.length !== 1) return undefined;
-  return (matches[0][1] ?? matches[0][2]).trim().toLowerCase().replace(/^@/, '') || undefined;
-}
 const asFolder = (value: unknown) => {
   const parts = Array.isArray(value) ? value.map(String) : typeof value === 'string' ? value.split(/\s*[/>›]\s*/) : [];
   const clean = parts.map((part) => part.replace(/[\\\0\r\n]/g, '').trim().slice(0, 60)).filter(Boolean).slice(0, 4);
@@ -186,22 +204,21 @@ const asFolder = (value: unknown) => {
 /**
  * Repairs common model formatting mistakes and removes ungrounded constraints before strict validation:
  * - shape fixes: wrong types, out-of-range limits, folder strings, mode synonyms, unknown keys;
- * - grounding: sender filters and date windows the user never mentioned are dropped, outbound recipients must be
- *   addresses the user wrote, and placeholder labels are replaced. Steps that stay invalid are reported, not run.
+ * - outbound recipients must be addresses the user wrote. Invalid steps are reported.
  */
 const sideEffects = new Set<GenericStep['op']>(['drive.folder', 'drive.save_attachments', 'drive.save_text',
-  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'mail.label', 'mail.draft_replies', 'mail.send']);
+  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'mail.label', 'mail.draft_replies', 'mail.send', 'calendar.create_event', 'calendar.update_event', 'calendar.delete_event']);
 
-export function isSideEffectStep(step: unknown) {
-  if (!step || typeof step !== 'object') return false;
+export function sideEffectOperation(step: unknown) {
+  if (!step || typeof step !== 'object') return undefined;
   const fields = step as Record<string, unknown>;
-  return sideEffects.has(opAliases[String(fields.op ?? fields.operation ?? '').toLowerCase()]);
+  const op = opAliases[String(fields.op ?? fields.operation ?? '').toLowerCase()];
+  return sideEffects.has(op) ? op : undefined;
 }
 
 export function repairProgram(raw: unknown[], instruction: string, knownIds: string[] = [], knownKinds: Record<string, RowKind> = {}) {
   const text = instruction.toLowerCase();
   const typed = new Set([...instruction.matchAll(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g)].map((match) => match[0].toLowerCase()));
-  const mentionsTime = /\b(?:today|yesterday|week|weeks|month|months|day|days|recent|recently|latest|since|last|past)\b/.test(text);
   const ids = new Set(knownIds);
   const steps: GenericStep[] = [];
   const issues: string[] = [];
@@ -215,45 +232,27 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
   const aiFields = new Map<string, Set<string>>();
   // Steps dropped as ungrounded; later steps reading from them read from the dropped step's input instead.
   const skipped = new Map<string, string | undefined>();
-  // Use phrasing only to distinguish an invitation from a personal reminder when upgrading an older operation.
-  const arrangesMeetings = /(?:^|[.;,]|\b(?:then|and)\b)\s*(?:please\s+)?(?:schedule|arrange|book|coordinate|set up)\b[^.!?]{0,85}\b(?:meetings?|appointments?|calls?)\b/i.test(instruction) &&
-    /\b(?:from (?:incoming )?emails?|sender|invite|invitation|someone|attendees?|with [\w@])\b/i.test(instruction) && !/\b(?:remind\w*|personal)\b/.test(text);
   raw.slice(0, 15).forEach((entry, index) => {
     if (!entry || typeof entry !== 'object') { issues.push(`step ${index + 1}: not an object`); return; }
     const source = entry as Record<string, unknown>;
     let op = opAliases[String(source.op ?? source.operation ?? '').toLowerCase()];
     if (!op) { issues.push(`step ${index + 1}: unknown op "${String(source.op)}"`); return; }
-    const upgradeReminder = op === 'calendar.reminders' && arrangesMeetings &&
-      !raw.some((candidate) => candidate && typeof candidate === 'object' && 'op' in candidate && candidate.op === 'calendar.schedule_meetings');
-    if (upgradeReminder) op = 'calendar.schedule_meetings';
     const step: Record<string, unknown> = { op };
     for (const name of allowedKeys[op]) if (source[name] !== undefined && source[name] !== null && typeof source[name] !== 'boolean' ||
-      (name === 'include_attachments' || name === 'exists') && typeof source[name] === 'boolean') step[name] = source[name];
+      (['include_attachments', 'exists', 'flexible'].includes(name)) && typeof source[name] === 'boolean') step[name] = source[name];
     let id = String(source.id ?? `${op.split('.').pop()}_${index + 1}`).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '').slice(0, 24) || `step_${index + 1}`;
     const baseId = id;
     for (let suffix = 2; ids.has(id); suffix++) id = baseId.slice(0, 20) + '_' + suffix;
     step.id = id;
     if (typeof step.from === 'string') step.from = String(step.from).toLowerCase().replace(/[^a-z0-9_]+/g, '_');
-    if (upgradeReminder) step.from = steps.findLast((entry) => entry.op === 'mail.search')?.id ?? step.from;
     if (op === 'mail.search') {
       if (typeof source.about !== 'string' || source.about.trim().length < 3) delete step.about;
       step.keywords = (Array.isArray(source.keywords) ? source.keywords : typeof source.keywords === 'string' ? [source.keywords] : [])
         .map((word) => String(word).trim().slice(0, 40)).filter((word) => word.length >= 2).slice(0, 6);
       step.limit = clamp(source.limit, 1, 50) ?? 25;
-      // A sender filter is grounded only when the user wrote "from X" (not when X is merely a recipient).
-      const sender = typeof source.from_contains === 'string' ? source.from_contains.toLowerCase().trim().replace(/^@/, '') : '';
-      const explicitSender = requestedMailSender(instruction);
-      if (explicitSender) step.from_contains = explicitSender;
-      else if (!sender || !new RegExp('\\b(?:from|by|sent by)\\s+@?' + sender.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).test(text)) delete step.from_contains;
-      const subject = requestedMailSubject(instruction);
-      if (subject) {
-        step.subject_contains = subject;
-        step.keywords = [];
-      } else delete step.subject_contains;
-      const days = requestedMailDays(text);
-      if (days !== undefined) step.newer_than_days = days;
-      else if (!mentionsTime) delete step.newer_than_days;
-      else if (step.newer_than_days !== undefined) step.newer_than_days = clamp(step.newer_than_days, 1, 365);
+      for (const filter of ['from_contains', 'subject_contains', 'newer_than_days']) {
+        if (source[filter] !== undefined) step[filter] = source[filter];
+      }
     }
     if (op === 'photos.extract') {
       step.limit = clamp(source.limit, 1, 20) ?? 10;
@@ -323,6 +322,10 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
       step.to = (Array.isArray(source.to) ? source.to : [source.to]).map((value) => String(value ?? '').toLowerCase().trim()).filter((value) => typed.has(value));
       if (typeof step.from === 'string' && !ids.has(step.from)) delete step.from;
       if (!(step.to as string[]).length) { issues.push(`step "${id}": mail.send needs a recipient the user wrote; removed`); return; }
+      if ([step.subject, step.body].some((value) => typeof value === 'string' && unsupportedMailTemplate(value))) {
+        issues.push(`step "${id}": mail.send cannot use per-row fields or output from a reply step. Use actual message text or {{summary}}, {{count}}, {{rows}}, {{date}}.`);
+        return;
+      }
     }
     if (typeof step.from === 'string' && skipped.has(step.from)) {
       if (sideEffects.has(op)) { issues.push(`step "${id}": its input was rejected`); return; }
@@ -356,6 +359,15 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
         if (!ids.has(auto.id)) { steps.push(auto); ids.add(auto.id); kinds.set(auto.id, kinds.get(latest) ?? 'other'); summarized = true; }
       }
     }
+    if (op === 'mail.read_thread' && kinds.get(String(step.from)) !== 'mail') {
+      issues.push(`step "${id}": mail.read_thread needs email rows`);
+      return;
+    }
+    if ((op === 'calendar.create_event' || op === 'calendar.update_event') && Array.isArray(step.guests) &&
+        step.guests.some((guest) => typeof guest !== 'string' || !typed.has(guest.toLowerCase()))) {
+      issues.push(`step "${id}": Calendar guests must appear in the user's request`);
+      return;
+    }
     const parsed = genericStepSchema.safeParse(step);
     if (!parsed.success) {
       issues.push(`step "${id}" (${op}): ` + parsed.error.issues.map((issue) => `${issue.path.join('.') || 'value'} ${issue.message}`).join('; '));
@@ -367,7 +379,7 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     if (parsed.data.op === 'mail.search') kinds.set(parsed.data.id, 'mail');
     else if (parsed.data.op === 'photos.extract') kinds.set(parsed.data.id, 'photo');
     else if (parsed.data.op === 'drive.find') kinds.set(parsed.data.id, 'file');
-    else if (parsed.data.op === 'sheets.read') kinds.set(parsed.data.id, 'other');
+    else if (parsed.data.op === 'sheets.read' || parsed.data.op === 'calendar.check_availability') kinds.set(parsed.data.id, 'other');
     else if ('from' in parsed.data && parsed.data.from) kinds.set(parsed.data.id, kinds.get(parsed.data.from) ?? 'other');
   });
   return { steps, issues };

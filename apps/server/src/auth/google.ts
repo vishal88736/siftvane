@@ -195,6 +195,7 @@ export class GoogleAccounts {
         services: connectedServices(JSON.parse(String(row.granted_scopes)) as string[]),
       })) : [];
     return { google_enabled: this.enabled, live_enabled: this.enabled && this.config.inboxLive, user,
+      mcp_url: new URL('/mcp', this.config.publicUrl).href,
       active_inbox_id: this.config.inboxLive ? session?.inbox_id ?? 'sandbox' : 'sandbox', inboxes };
   }
 
@@ -522,6 +523,12 @@ export class GoogleAccounts {
   revokeInboxToken(userId: string, inboxId: string, id: string) {
     return Number(this.db.prepare('DELETE FROM inbox_mcp_tokens WHERE user_id=? AND inbox_id=? AND substr(token_hash,1,24)=?')
       .run(userId, inboxId, id).changes) > 0;
+  }
+
+  mcpHasScope(inboxId: string, tokenId: string, scope: string) {
+    const row = this.db.prepare('SELECT scopes FROM inbox_mcp_tokens WHERE inbox_id=? AND substr(token_hash,1,24)=? AND expires_at>?')
+      .get(inboxId, tokenId, Date.now());
+    return Boolean(row && (JSON.parse(String(row.scopes)) as string[]).includes(scope));
   }
 
   authenticateMcp(token: string): McpGrant | undefined {
