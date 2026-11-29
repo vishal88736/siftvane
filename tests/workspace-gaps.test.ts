@@ -400,7 +400,7 @@ it('keeps model review steps inside the originating MCP token scopes', async () 
   }
 }, 60_000);
 
-it('repairs real model mistakes and drops ungrounded senders, time windows, and placeholder recipients', async () => {
+it('repairs real model mistakes and preserves valid search filters and drops placeholder recipients', async () => {
   const { repairProgram } = await import('../apps/server/src/platform/generic.js');
   // Verbatim shapes produced by qwen2.5:7b during evaluation.
   const { steps, issues } = repairProgram([
@@ -414,13 +414,24 @@ it('repairs real model mistakes and drops ungrounded senders, time windows, and 
     { id: 'mystery', op: 'shell.exec', command: 'rm -rf /' },
   ], 'Summarize my order and delivery emails into a doc, track them, remind me of deadlines, and email sam@team.example');
   expect(steps.find((step) => step.op === 'mail.search')).toEqual({ id: 'search_emails', op: 'mail.search', keywords: ['order', 'delivery'],
-    include_attachments: false, limit: 50 });
+    include_attachments: false, limit: 50, from_contains: 'example.com', newer_than_days: 30 });
   expect(steps.find((step) => step.op === 'sheets.append')).toMatchObject({ tab: 'Rows' });
   expect(steps.find((step) => step.op === 'mail.label')).toMatchObject({ label: 'SIFTVANE_ORDER' });
   expect(steps.find((step) => step.op === 'calendar.reminders')).toMatchObject({ date_field: 'deadline', time_utc: '09:00' });
   expect(steps.find((step) => step.op === 'docs.write')).toMatchObject({ folder: ['Summary Docs'], mode: 'replace_section' });
   expect(steps.filter((step) => step.op === 'mail.send')).toEqual([{ id: 'send_email', op: 'mail.send', to: ['sam@team.example'], subject: 'Summary', body: 'Done' }]);
   expect(issues).toEqual(['step "approval": mail.send needs a recipient the user wrote; removed', 'step 8: unknown op "shell.exec"']);
+});
+
+it('rejects model plans that try to email an unresolved reference to a reply step', async () => {
+  const { repairProgram } = await import('../apps/server/src/platform/generic.js');
+  const { steps, issues } = repairProgram([
+    { id: 'inbox', op: 'mail.search' },
+    { id: 'draft', op: 'mail.draft_replies', from: 'inbox', subject: 'Re: {{subject}}', body: 'Reply to the question.' },
+    { id: 'send', op: 'mail.send', to: ['sam@team.example'], subject: 'Follow-up', body: '{{draft.body}}' },
+  ], 'Write to sam@team.example.');
+  expect(steps.map((step) => step.id)).toEqual(['inbox', 'draft']);
+  expect(issues).toEqual([expect.stringContaining('mail.send cannot use per-row fields or output from a reply step')]);
 });
 
 it('repairs data flow: recipients are not senders, attachments come from mail, and {{summary}} gets a summarize step', async () => {
@@ -433,7 +444,7 @@ it('repairs data flow: recipients are not senders, attachments come from mail, a
     { id: 'save_attachments', op: 'drive.save_attachments', from: 'extract_pdfs', folder: ['Invoices'] },
     { id: 'send_summary', op: 'mail.send', to: ['sam@team.example'], subject: 'Summary', body: '{{summary}}' },
   ], 'Make a doc summarizing my order emails, save invoice PDFs, then email it to sam@team.example');
-  expect(steps.find((step) => step.id === 'search_orders')).not.toHaveProperty('from_contains');
+  expect(steps.find((step) => step.id === 'search_orders')).toHaveProperty('from_contains', 'sam@team.example');
   expect(steps.find((step) => step.id === 'save_attachments')).toMatchObject({ from: 'search_emails' });
   expect(steps.map((step) => step.id)).toEqual(['search_orders', 'search_emails', 'extract_pdfs', 'save_attachments', 'summary_for_send_summary', 'send_summary']);
   expect(repairProgram([{ id: 'a', op: 'mail.search', keywords: ['x'], from_contains: 'billing@aws.example' }],
@@ -610,7 +621,7 @@ it('CLI agents can find and read the user\'s Drive over MCP only with workspace:
 
 it('writes one line per row when the model uses row fields in doc text, and reads only the best-matching sheet', () => withPlan({ reasoning: 'List vendor terms.', name: 'Vendor Terms', program: [
   { id: 'find', op: 'drive.find', query: 'Vendor Contacts', kind: 'sheet' },
-  { id: 'rows', op: 'sheets.read', from: 'find', tab: 'Sheet1' },
+  { id: 'rows', op: 'sheets.read', from: 'find', tab: 'Vendors' },
   { id: 'doc', op: 'docs.write', title: 'Vendor Payment Terms', heading: 'Vendors', content: 'Payment terms by vendor:\n{{vendor}} – {{payment_terms}}' }] },
 async (runtime) => {
   const { agent_id } = await createAgent(runtime, 'Read my Vendor Contacts sheet and make a doc listing each vendor with their payment terms');
@@ -801,3 +812,55 @@ it('upserts tracked rows by normalized key, preserving blank cells and appending
     action_name: 'upsert_sheet_rows', output_summary: '1 updated, 1 appended', verified: true,
   }));
 }, (prompt) => prompt.startsWith('Extract these fields') ? { items: [] } : { done: true }), 60_000);
+
+
+it('keeps leading-zero identifiers and honors an explicit one-shot request', async () => {
+  const { asNumber } = await import('../apps/server/src/platform/programExecutor.js');
+  const { statedSchedule } = await import('../apps/server/src/platform/planner.js');
+  expect(asNumber('001234')).toBeUndefined();
+  expect(asNumber('1234')).toBe(1234);
+  expect(asNumber('0.50')).toBe(0.5);
+  expect(statedSchedule('File the Weekly Status report once')).toBe('one_shot');
+});
+
+
+it('rejects a partially repaired plan when a write is still missing', async () => {
+  const { llmPlan } = await import('../apps/server/src/platform/llmPlanner.js');
+  const doc = { id: 'doc', op: 'docs.write', title: 'Notes', heading: 'Status', content: 'Done.' };
+  const send = { id: 'send', op: 'mail.send', to: ['sam@team.example'], subject: 'Notes', body: '{{doc.body}}' };
+  const model = await fakeModel([
+    { reasoning: 'Write and send.', program: [doc, send] },
+    { reasoning: 'Write only.', program: [doc] },
+  ]);
+  try {
+    await expect(llmPlan(model.agent, 'Write notes and email sam@team.example.', 'sandbox'))
+      .rejects.toMatchObject({ message: 'PLANNER_ACTION_DROPPED' });
+  } finally { await model.close(); }
+});
+
+it.each([
+  ['Read support conversations and keep messages requesting a replacement.', [
+    { id: 'inbox', op: 'mail.search', subject_contains: 'Support' },
+    { id: 'threads', op: 'mail.read_thread', from: 'inbox' },
+    { id: 'replacement', op: 'branch', from: 'threads', when: 'match', condition: 'Requests a replacement' },
+  ]],
+  ['Check whether I am free Tuesday at 09:00, then propose a focus block.', [
+    { id: 'availability', op: 'calendar.check_availability', start: '2030-01-08T09:00:00Z', end: '2030-01-08T09:30:00Z' },
+    { id: 'free', op: 'filter', from: 'availability', field: 'available', contains: 'yes' },
+    { id: 'block', op: 'calendar.create_event', from: 'free', title: 'Focus', start: '{{start}}', end: '{{end}}' },
+  ]],
+  ['Find design notes in Drive and save their summary in a Google Doc.', [
+    { id: 'find', op: 'drive.find', query: 'Design notes' },
+    { id: 'read', op: 'drive.read', from: 'find' },
+    { id: 'summary', op: 'summarize', from: 'read' },
+    { id: 'doc', op: 'docs.write', from: 'summary', title: 'Design summary', heading: 'Notes', content: '{{summary}}' },
+  ]],
+] as const)('validates an atomic model plan for %s', async (instruction, program) => {
+  const { llmPlan } = await import('../apps/server/src/platform/llmPlanner.js');
+  const model = await fakeModel({ reasoning: 'Compose the requested primitives.', program });
+  try {
+    const result = await llmPlan(model.agent, instruction, 'sandbox');
+    expect(result.issues).toEqual([]);
+    expect(result.program.map(({ op }) => op)).toEqual(program.map(({ op }) => op));
+  } finally { await model.close(); }
+});

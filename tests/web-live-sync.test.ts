@@ -333,6 +333,14 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
         await writeFile(path.join(shots, `about-${size}.png`), Buffer.from(hero.data, 'base64'));
       }
     }
+    await page.send('Page.navigate', { url: origin + '/settings#developer' });
+    const connection = await until('single MCP connection', () => page.evaluate<{
+      endpoints: string[]; providerPicker: boolean;
+    }>(`({ endpoints: [...document.querySelectorAll('#developer pre')].map((entry) => entry.textContent),
+      providerPicker: [...document.querySelectorAll('h2')].some((entry) => entry.textContent.trim() === 'AI provider') })`),
+    (state) => state.endpoints.length > 0);
+    expect(connection.endpoints).toEqual([expect.stringMatching(/^https?:\/\/[^\s]+\/mcp$/)]);
+    expect(connection.providerPicker).toBe(false);
     expect(page.errors).toEqual([]);
   } finally {
     await client?.close().catch(() => undefined);

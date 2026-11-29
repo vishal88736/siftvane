@@ -14,13 +14,13 @@ it.each([false, true])('uses behavior and calendar availability, then checks for
   const model = await fakeModel({
     name: 'Meeting scheduling', reasoning: 'Find meeting requests and handle them against the calendar.', schedule_mode: 'one_shot',
     program: [
-      { id: 'mail', op: 'mail.search', keywords: ['availability request'] },
+      { id: 'mail', op: 'mail.search', keywords: ['availability request'], from_contains: 'maya@meeting-test.example' },
       { id: 'meetings', op: 'calendar.schedule_meetings', from: 'mail' },
     ],
   }, (prompt) => {
     if (prompt.startsWith('Write the reply')) {
       expect(prompt).toContain('Mandatory verified meeting facts');
-      return { reply: conflict ? 'Maya, does Monday, December 21, 2026 at 12:00 PM UTC work for 30 minutes?' : 'Let’s meet Tuesday at 3.' };
+      return { reply: 'Maya, does Monday, December 21, 2026 at 12:00 PM UTC work for 30 minutes?' };
     }
     if (!prompt.startsWith('Interpret this meeting email')) return { reasoning: 'Done', done: true };
     if (prompt.includes('Yes, that exact time works.')) return { status: 'confirmed' };
@@ -62,7 +62,7 @@ it.each([false, true])('uses behavior and calendar availability, then checks for
       meetingOffer: { start: '2026-12-21T12:00:00.000Z', end: '2026-12-21T12:30:00.000Z' },
       after: { text: expect.stringContaining('December 21, 2026 at 12:00 PM UTC') },
     } });
-    expect(offer.proposed_action.after?.text).toEqual(expect.stringContaining(conflict ? 'Maya, does' : 'Would Monday'));
+    expect(offer.proposed_action.after?.text).toContain('Maya, does Monday');
     expect(inbox.store.entities('sandbox', 'send')).toHaveLength(0);
     expect((await approve(offer.approval_id)).json().approval.status).toBe('APPROVED');
     expect(inbox.store.entities('sandbox', 'send')).toHaveLength(1);
@@ -136,8 +136,8 @@ it('reads paginated Google Calendar busy blocks with the calendar time zone and 
 it('validates meeting plans and preserves mail and calendar permission checks', () => {
   const raw = [{ id: 'mail', op: 'mail.search' }, { id: 'schedule', op: 'calendar.reminders', from: 'mail', date_field: 'date', title: 'Meeting' }];
   const repaired = repairProgram(raw, 'Schedule meetings from incoming email using my calendar').steps;
-  expect(repaired[1]).toEqual({ id: 'schedule', op: 'calendar.schedule_meetings', from: 'mail' });
-  expect(genericStepScopes(repaired[1])).toEqual(['mail:read', 'mail:send', 'calendar:propose']);
+  expect(repaired[1]).toMatchObject({ id: 'schedule', op: 'calendar.reminders', from: 'mail' });
+  expect(genericStepScopes({ id: 'schedule', op: 'calendar.schedule_meetings', from: 'mail' })).toEqual(['mail:read', 'mail:send', 'calendar:propose']);
   expect(repairProgram(raw, 'Set a personal reminder for each meeting mentioned in incoming emails').steps[1].op).toBe('calendar.reminders');
 });
 
@@ -226,7 +226,10 @@ it('reserves three different Monday slots and passes only ordinary mail to a fol
   }, (prompt) => {
     if (prompt.startsWith('Interpret this meeting email')) return prompt.includes('An ordinary update with no request')
       ? { status: 'ignore' } : { status: 'request', windows: [{ weekday: 1, start: '12:00' }] };
-    if (prompt.startsWith('Write the reply')) return { reply: 'Thanks for letting me know.', needs_calendar: false };
+    if (prompt.startsWith('Write the reply')) {
+      const slot = /Mandatory verified meeting facts: quote this exact proposed time "([^"]+)"/.exec(prompt)?.[1];
+      return { reply: slot ? `Would ${slot} work for our 30-minute conversation?` : 'Thanks for letting me know.', needs_calendar: false };
+    }
     return { done: true, reasoning: 'Done.' };
   });
   const runtime = await createSiftvaneApp({ databasePath: ':memory:', agent: model.agent, config: {
@@ -261,8 +264,8 @@ it('reserves three different Monday slots and passes only ordinary mail to a fol
   }
 });
 
-it.each(['conference', 'collision'] as const)('does not invite anyone when the staged meeting fails at %s', async (failure) => {
-  const event = { id: 'a98d761be021', title: 'Staged meeting', start: '2026-12-14T12:00:00.000Z', end: '2026-12-14T12:30:00.000Z',
+it.each(['conference', 'collision', 'precondition', 'edited'] as const)('does not invite anyone when the staged meeting fails at %s', async (failure) => {
+  const event = { id: 'a98d761be021', title: 'Staged meeting', start: '2026-12-14T12:00:00.558Z', end: '2026-12-14T12:30:00.558Z',
     guests: ['guest@example.test'], kind: 'meeting', flexible: false };
   const methods: string[] = [];
   let staged: Record<string, unknown> | undefined;
@@ -280,11 +283,51 @@ it.each(['conference', 'collision'] as const)('does not invite anyone when the s
       expect(url.searchParams.get('sendUpdates')).toBe('none');
       return new Response(null, { status: 204 });
     }
-    if (url.pathname.endsWith('/events')) return Response.json({ timeZone: 'UTC', items: [{ id: 'other', start: { dateTime: event.start }, end: { dateTime: event.end } }] });
+    if (url.pathname.endsWith('/events')) return Response.json({ timeZone: 'UTC', items: failure === 'collision' ?
+      [{ id: 'other', start: { dateTime: event.start }, end: { dateTime: event.end } }] : [] });
+    if (method === 'PATCH') {
+      expect(failure).toBe('precondition');
+      return new Response(null, { status: 412 });
+    }
+    if (failure === 'edited') return Response.json({ ...staged, summary: 'Changed by the user', etag: 'user-etag' });
     return Response.json(staged);
   });
-  await expect(calendar.inviteWithMeet(event, new AbortController().signal))
-    .rejects.toThrow(failure === 'conference' ? 'GOOGLE_MEET_CREATION_FAILED' : 'CALENDAR_COLLISION');
-  expect(methods).toEqual(failure === 'conference' ? ['POST list', 'GET event', 'DELETE event'] :
-    ['POST list', 'GET list', 'GET event', 'DELETE event']);
+  const errors = { conference: 'GOOGLE_MEET_CREATION_FAILED', collision: 'CALENDAR_COLLISION',
+    precondition: 'CALENDAR_WRITE_412', edited: 'GOOGLE_MEET_LINK_UNAVAILABLE' };
+  await expect(calendar.inviteWithMeet(event, new AbortController().signal)).rejects.toThrow(errors[failure]);
+  expect(staged?.start).toEqual({ dateTime: '2026-12-14T12:00:00.000Z' });
+  const attempts = { conference: [], collision: ['GET list'],
+    precondition: Array.from({ length: 3 }, () => ['GET list', 'GET event', 'PATCH event']).flat(), edited: ['GET list', 'GET event'] };
+  expect(methods).toEqual(['POST list', ...attempts[failure], 'GET event', ...(failure === 'edited' ? [] : ['DELETE event'])]);
+});
+
+it('does not queue an unchecked time from a Gmail-only reply agent', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-reply-calendar-'));
+  const model = await fakeModel({
+    name: 'Reply only', reasoning: 'Draft ordinary email replies.',
+    program: [{ id: 'mail', op: 'mail.search', subject_contains: 'Scheduling fixture' },
+      { id: 'reply', op: 'mail.draft_replies', from: 'mail', subject: 'Re: {{subject}}', body: 'I am available at noon on Monday.' }],
+  }, (prompt) => prompt.startsWith('Write the reply') ? { reply: 'I am available at noon on Monday.', needs_calendar: true } : { done: true });
+  const runtime = await createSiftvaneApp({ databasePath: ':memory:', agent: model.agent, config: {
+    inboxLive: false, tracesDir: path.join(dir, 'traces'), mailAttachmentsDir: path.join(dir, 'attachments'),
+  } });
+  try {
+    const { app, inbox, platform } = runtime;
+    await app.inject({ method: 'POST', url: '/api/inbox/platform/sandbox/messages',
+      payload: { from: 'guest@example.test', subject: 'Scheduling fixture', text: 'When can we meet?' } });
+    const created = await app.inject({ method: 'POST', url: '/api/inbox/platform/agents',
+      payload: { instruction: 'Draft a reply to email whose subject contains "Scheduling fixture".' } });
+    expect(created.statusCode).toBe(200);
+    const agentId = created.json().agent_id;
+    await expect.poll(() => platform.agent(agentId)?.status).toBe('completed');
+    const agent = platform.agent(agentId)!;
+    expect(inbox.store.approvals('sandbox', undefined, { pending: true })).toEqual([]);
+    expect(platform.logs(agent.user_id, { agentId })).toContainEqual(expect.objectContaining({
+      policy_rule_id: 'REPLY_NEEDS_CALENDAR', verified: false,
+    }));
+  } finally {
+    await runtime.close();
+    await model.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

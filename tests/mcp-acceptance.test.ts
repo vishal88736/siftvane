@@ -53,6 +53,25 @@ it('advertises Siftvane while accepting an existing MCP token', () => runtimeTes
   }
 }));
 
+it('executes a client-composed plan through the same MCP endpoint without a configured model', () => runtimeTest(async (runtime, base) => {
+  runtime.inbox.useAgent({ mode: 'offline-smoke', provider: 'local', model: 'off', timeoutMs: 0, rates: {input: 0, output: 0} });
+  const client = await connect(base, (await mint(runtime, ['agent:manage', 'workspace:write'])).token);
+  try {
+    expect((await client.listTools()).tools.find((tool) => tool.name === 'provision_and_run_agent')?.inputSchema.properties).toHaveProperty('program');
+    const call = async (args: Record<string, unknown>) => payload(await client.callTool({ name: 'provision_and_run_agent', arguments: args }));
+    const result = await call({ user_instruction: 'Make an onboarding folder and save the starter checklist there.', schedule_mode: 'one_shot', wait_seconds: 5,
+      program: [{ id: 'folder', op: 'drive.folder', path: ['Onboarding'] },
+        { id: 'file', op: 'drive.save_text', folder: ['Onboarding'], name: 'checklist.txt', content: 'Verify account access.' }] });
+    expect(result).toMatchObject({ status: 'completed', plan_summary: { planner: 'mcp-client' }, artifacts: expect.arrayContaining([
+      expect.objectContaining({ service: 'drive_file' }),
+    ]) });
+    expect(await call({ user_instruction: 'Search my inbox for notes.', program: [{ id: 'scan', op: 'mail.search' }] }))
+      .toMatchObject({ error: 'MCP_SCOPE_REQUIRED' });
+    expect(await call({ user_instruction: 'Find messages about a critical incident.', program: [{ id: 'scan', op: 'mail.search', about: 'critical incident' }] }))
+      .toMatchObject({ error: 'MCP_MODEL_STEP_UNAVAILABLE' });
+  } finally { await client.close(); }
+}));
+
 it('uses x-api-key and the actual pnpm stdio bridge, scopes a read-only token, rejects query credentials, and revokes the token', () =>
   runtimeTest(async (runtime, base) => {
     const grant = await mint(runtime, ['mail:read']);
@@ -315,4 +334,27 @@ it('accepts wide A1 ranges through the MCP Sheets tool and verifies the written 
     const state = runtime.inbox.store.entity('sandbox', 'workspace', artifact.logical_key) as { tabs: Array<{ rows: unknown[][] }> };
     expect(state.tabs[0].rows.map((row) => row.slice(26))).toEqual(values);
   } finally { await client.close(); }
+}));
+
+it('exposes scoped Calendar availability, labeling, and keyed sheet upserts', () => runtimeTest(async (runtime, base) => {
+  const reader = await connect(base, (await mint(runtime, ['mail:read'])).token);
+  const writer = await connect(base, (await mint(runtime, ['mail:read', 'mail:label', 'calendar:propose', 'workspace:write'])).token);
+  const call = async (client: Client, name: string, args: Record<string, unknown>) => payload(await client.callTool({ name, arguments: args }));
+  try {
+    const range = { start: '2026-12-07T09:00:00Z', end: '2026-12-07T10:00:00Z' };
+    expect(await call(reader, 'calendar_check_availability', range)).toMatchObject({ error: 'MCP_SCOPE_REQUIRED' });
+    expect(await call(writer, 'calendar_check_availability', range)).toMatchObject({ timeZone: 'UTC', busy: expect.any(Array) });
+    const [message] = await call(writer, 'search_messages', { max_results: 1 });
+    const label = { message_id: message.id, label: 'SIFTVANE_CHECKED' };
+    expect(await call(reader, 'mail_label_message', label)).toMatchObject({ error: 'MCP_SCOPE_REQUIRED' });
+    expect(await call(writer, 'mail_label_message', label)).toMatchObject({ verified: true });
+    expect(runtime.inbox.store.entity('sandbox', 'mail', message.id)?.labels).toContain(label.label);
+
+    expect(await call(writer, 'sheets_create_tracker', { title: 'Inventory', sheets: [{ name: 'Items', headers: ['SKU', 'State'] }] }))
+      .toMatchObject({ verified: true });
+    const upsert = (rows: string[][]) => call(writer, 'sheets_upsert_rows', { title: 'Inventory', sheet_name: 'Items',
+      key_column: 'SKU', columns: ['SKU', 'State'], rows });
+    expect(await upsert([['A-1', 'new']])).toMatchObject({ updated: 0, appended: 1, verified: true });
+    expect(await upsert([['A-1', 'ready'], ['B-2', 'new']])).toMatchObject({ updated: 1, appended: 1, verified: true });
+  } finally { await Promise.all([reader.close(), writer.close()]); }
 }));
