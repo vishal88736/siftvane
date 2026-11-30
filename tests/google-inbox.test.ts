@@ -72,7 +72,7 @@ async function createFixture() {
   let sendCount = 0;
   let revokeCount = 0;
   let refreshCount = 0;
-  const listStatuses: (number | { status: number; reason: string })[] = [];
+  const listStatuses: (number | { status: number; reason: string; message?: string })[] = [];
   const programQueries: URLSearchParams[] = [];
   let attachmentCalls = 0;
   let includePinnedLink = false;
@@ -174,7 +174,7 @@ async function createFixture() {
     if (endpoint.endsWith('/threads')) {
       const status = listStatuses.shift();
       if (status) return typeof status === 'number' ? Response.json({ debug: access }, { status }) :
-        Response.json({ error: { details: [{ reason: status.reason }] }, debug: access }, { status: status.status });
+        Response.json({ error: { message: status.message, details: [{ reason: status.reason }] }, debug: access }, { status: status.status });
       return googleResult({ threads: [{ id: 'thread-one' }] });
     }
     if (endpoint.endsWith('/messages') && url.searchParams.get('q')?.startsWith('from:@github.com ')) {
@@ -563,6 +563,28 @@ it('retries one 401, backs off a 429, maps 403, and scopes verification lookups 
     const absent = await client.callTool({ name: 'get_verification_code', arguments: { expected_sender_domain: 'github.com', max_age_minutes: 1 } });
     expect(output(absent)).toEqual({ found: false });
   } finally { await client.close(); }
+}));
+
+it('waits out a per-minute Gmail quota and retries instead of failing the call', () => fixture(async (test) => {
+  process.env.SIFTVANE_GOOGLE_QUOTA_WAIT_MS = '40';
+  await test.login();
+  await test.connect('readonly');
+  const inbox = await test.getInbox();
+  const client = await test.mcp(await test.issueToken(inbox, ['mail:read']));
+  const quota = { status: 403, reason: 'rateLimitExceeded',
+    message: "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com'" };
+  try {
+    test.respondToList(quota, quota);
+    const started = Date.now();
+    expect(output(await client.callTool({ name: 'list_threads' }))).toHaveLength(1);
+    // Two pauses of 1× and 2× the quota wait, shared by every request for the account.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(110);
+    test.respondToList(quota, quota, quota, quota);
+    expect(output(await client.callTool({ name: 'list_threads' }))).toEqual({ error: 'GOOGLE_RATE_LIMIT' });
+  } finally {
+    delete process.env.SIFTVANE_GOOGLE_QUOTA_WAIT_MS;
+    await client.close();
+  }
 }));
 
 it('searches Gmail using the requested filters, follows pages, and loads only requested attachment bytes', () => fixture(async (test) => {
@@ -977,6 +999,8 @@ it('learns structurally matched replies without Re: immediately after OAuth cons
   await test.login();
   test.seedStructuralReply();
   const model = await fakeModel({}, (prompt) => {
+    // Learning also asks the model which actions each reply shows (workflow memory); this mailbox's reply shows none.
+    if (prompt.startsWith('Below are emails the owner answered')) return { items: [] };
     expect(prompt).toContain('## Meeting & Scheduling Preferences');
     expect(prompt).toContain('I take calls on Tuesdays and Thursdays from 2 to 5 PM IST.');
     return { markdown: '# How I handle my email\n\n## Meeting & Scheduling Preferences\nI take calls on Tuesdays and Thursdays from 2 to 5 PM IST.' };

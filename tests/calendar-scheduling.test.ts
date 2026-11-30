@@ -99,6 +99,15 @@ it.each([false, true])('uses behavior and calendar availability, then checks for
   }
 });
 
+it('keeps a requested Google Meet link on a planned calendar event', () => {
+  const { steps, issues } = repairProgram([{ id: 'meet', op: 'calendar.create_event', title: 'Design review', start: '2026-12-02T11:00:00Z',
+    end: '2026-12-02T11:30:00Z', meet: true }], 'Set up a design review with a Google Meet link on 2 December at 11:00 UTC.');
+  expect(issues).toEqual([]);
+  expect(steps[0]).toMatchObject({ op: 'calendar.create_event', meet: true, guests: [] });
+  expect(repairProgram([{ id: 'plain', op: 'calendar.create_event', title: 'Focus', start: '2026-12-02T11:00:00Z', end: '2026-12-02T12:00:00Z' }],
+    'Block focus time.').steps[0]).toMatchObject({ meet: false });
+});
+
 it('reads paginated Google Calendar busy blocks with the calendar time zone and sends invitation updates on managed event writes', async () => {
   const calls: Array<{ url: URL; init: RequestInit | undefined }> = [];
   const calendar = new GoogleCalendar(async () => '', 'primary', () => {}, async (input, init) => {
@@ -227,7 +236,7 @@ it('reserves three different Monday slots and passes only ordinary mail to a fol
     if (prompt.startsWith('Interpret this meeting email')) return prompt.includes('An ordinary update with no request')
       ? { status: 'ignore' } : { status: 'request', windows: [{ weekday: 1, start: '12:00' }] };
     if (prompt.startsWith('Write the reply')) {
-      const slot = /Mandatory verified meeting facts: quote this exact proposed time "([^"]+)"/.exec(prompt)?.[1];
+      const slot = /Mandatory verified meeting facts: the proposed time is "([^"]+)"/.exec(prompt)?.[1];
       return { reply: slot ? `Would ${slot} work for our 30-minute conversation?` : 'Thanks for letting me know.', needs_calendar: false };
     }
     return { done: true, reasoning: 'Done.' };
@@ -330,4 +339,56 @@ it('does not queue an unchecked time from a Gmail-only reply agent', async () =>
     await model.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('checks a meeting offer by the values it states, not its wording: a wrong time is sent back, a natural rewording is accepted', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-offer-check-'));
+  const drafts: string[] = [];
+  let expectedStart = '';
+  const { localStamp } = await import('../apps/server/src/platform/programExecutor.js');
+  const model = await fakeModel({
+    name: 'Meet', reasoning: 'Arrange meeting requests.', schedule_mode: 'one_shot',
+    program: [{ id: 'mail', op: 'mail.search', subject_contains: 'Offer check' }, { id: 'meet', op: 'calendar.schedule_meetings', from: 'mail' }],
+  }, (prompt) => {
+    if (prompt.startsWith('Interpret this meeting email')) return { status: 'request', windows: [{ weekday: 1, start: '12:00' }], minutes: 30 };
+    if (prompt.startsWith('Write the reply')) {
+      const label = /the proposed time is "([^"]+)"/.exec(prompt)![1];
+      expectedStart = localStamp(new Date(Date.parse(label.replace(' at ', ' '))).toISOString(), 'UTC');
+      // First draft: the wrong hour. Second: the right slot in loose wording ("noon", "half an hour").
+      const reply = drafts.length ? 'Hi, would Monday at noon work for half an hour?' : 'Hi, would Monday at 3 pm work for half an hour?';
+      drafts.push(reply);
+      return { reply, needs_calendar: false };
+    }
+    if (prompt.startsWith('Read this draft reply')) {
+      const slot = /local date and time in the (\S+) time zone/.exec(prompt)?.[1];
+      expect(slot).toBeTruthy();
+      const draft = JSON.parse(/DRAFT REPLY: (".*")/.exec(prompt)![1]) as string;
+      return { proposals: [{ start: draft.includes('noon') ? expectedStart : expectedStart.replace(/T\d\d/, 'T15'), minutes: 30 }], presented_as_booked: false };
+    }
+    return { done: true, reasoning: 'Done.' };
+  });
+  const runtime = await createSiftvaneApp({ databasePath: ':memory:', agent: model.agent, config: {
+    inboxLive: false, tracesDir: path.join(dir, 'traces'), mailAttachmentsDir: path.join(dir, 'attachments'),
+  } });
+  try {
+    const { app, inbox, platform } = runtime;
+    await app.inject({ method: 'POST', url: '/api/inbox/platform/sandbox/messages', payload: { from: 'offer@example.test', subject: 'Offer check', text: 'Can we meet?' } });
+    const created = await app.inject({ method: 'POST', url: '/api/inbox/platform/agents', payload: { instruction: 'Arrange meetings for mail whose subject contains "Offer check".' } });
+    const agentId = created.json().agent_id;
+    await expect.poll(() => Boolean(platform.agent(agentId)?.state.last_run_id && !platform.agent(agentId)?.state.running_run_id)).toBe(true);
+    const [offer] = inbox.store.meetingApprovals('sandbox');
+    expect(drafts).toHaveLength(2);
+    expect(offer?.proposed_action.after?.text).toBe(drafts[1]);
+    const rejected = inbox.store.sqlite.prepare("SELECT output_summary FROM agent_execution_logs WHERE action_name='meeting_offer_draft'").all() as Array<{ output_summary: string }>;
+    expect(rejected[0]?.output_summary).toMatch(/proposes .*15:00 instead of .*12:00/);
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('reads a meeting confirmation however the model writes the fields it leaves empty', () => {
+  for (const empty of [{}, { windows: [] }, { windows: null, specific_date: '', time: null }])
+    expect(meetingIntent.safeParse({ status: 'confirmed', minutes: 30, ...empty }).success).toBe(true);
+  expect(meetingIntent.safeParse({ status: 'request', windows: [{ weekday: 9, start: '16:00' }] }).success).toBe(false);
 });
