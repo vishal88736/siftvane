@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS behavior_profiles (
   revision INTEGER NOT NULL DEFAULT 0
 );
 
+-- Personal rules: standing instructions the owner writes and edits at any time (e.g. "client disputes: verify, then record in
+-- Notion"). Kept apart from behavior.md so rebuilding the learned profile never touches them.
+CREATE TABLE IF NOT EXISTS personal_rules (
+  id TEXT PRIMARY KEY,
+  inbox_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  instruction TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  position INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS personal_rules_inbox ON personal_rules(inbox_id, position);
+
 CREATE TABLE IF NOT EXISTS agent_switch_history (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,

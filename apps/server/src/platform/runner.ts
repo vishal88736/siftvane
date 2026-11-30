@@ -53,9 +53,25 @@ export class MissionRunner {
   constructor(private readonly engine: InboxEngine, private readonly platform: PlatformService,
     private readonly options: { webOrigin: string; tickMs?: number; behavior?: BehaviorLearner }) {
     this.recipes = new RecipeService(engine, platform, this);
-    engine.on('state', (state: { halted?: boolean }) => {
+    engine.on('state', (state: { halted?: boolean; approval?: string }) => {
       if (state?.halted === true) this.platform.haltAll('KILL_SWITCH_ENGAGED');
+      if (state?.approval) this.wakeForAnswer(state.approval);
     });
+  }
+
+  /** An answered owner question is acted on right away rather than at the agent's next scheduled run. */
+  private wakeForAnswer(approvalId: string) {
+    const approval = this.engine.store.approval(approvalId);
+    const agentId = approval?.proposed_action.after?.agent_id;
+    if (approval?.status !== 'APPROVED' || !['owner_question', 'owner_tool_call'].includes(approval.proposed_action.playbook) || typeof agentId !== 'string') return;
+    const now = new Date().toISOString();
+    // A one-shot agent waits in input_required for its questions; one more run uses the answer before it completes.
+    const agent = this.platform.agent(agentId);
+    const resumable = agent?.status === 'input_required' && !agent.state.running_run_id && agent.state.phase !== 'awaiting_photo_selection';
+    const woken = this.platform.updateAgentIfStatus(agentId, 'active', () => ({ next_run_at: now })) ?? (resumable
+      ? this.platform.updateAgentIfStatus(agentId, 'input_required', (current) => ({ status: 'active', next_run_at: now, state: { ...current.state, phase: 'start' } }))
+      : null);
+    if (woken) setImmediate(() => void this.tick());
   }
 
   start() {
@@ -127,7 +143,8 @@ export class MissionRunner {
       throw new Error(/^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
     }
     const stated = statedSchedule(instruction);
-    const tracksMeetings = planned.program.some((step) => step.op === 'calendar.schedule_meetings');
+    // Meeting threads and owner questions continue over later emails, so these agents keep running unless told otherwise.
+    const tracksMeetings = planned.program.some((step) => step.op === 'calendar.schedule_meetings' || step.op === 'inbox.assist');
     const scheduleMode = explicitlyOneShot(instruction) ? 'one_shot' : planned.scheduleMode !== 'one_shot' ? planned.scheduleMode :
       stated !== 'one_shot' ? stated : tracksMeetings && !/\b(?:just once|only once|one[- ]time|one[- ]off)\b/i.test(instruction) ? 'continuous' : 'one_shot';
     return { compiled: planFromProgram({ program: planned.program, name: planned.name, scheduleMode, reasoning: planned.reasoning },
@@ -188,7 +205,7 @@ export class MissionRunner {
     }
     const { steps, issues } = repairProgram(program, instruction);
     if (issues.length || !steps.length) throw new PlannerFailure('PLANNER_PROGRAM_INVALID', issues);
-    const modelSteps = steps.filter((step) => ['branch', 'classify', 'extract', 'mail.draft_replies', 'calendar.schedule_meetings'].includes(step.op) ||
+    const modelSteps = steps.filter((step) => ['branch', 'classify', 'extract', 'mail.draft_replies', 'calendar.schedule_meetings', 'inbox.assist'].includes(step.op) ||
       (step.op === 'mail.search' && step.about) || (step.op === 'summarize' && step.instructions));
     if (modelSteps.length) throw new PlannerFailure('MCP_MODEL_STEP_UNAVAILABLE', modelSteps.map((step) =>
       `${step.id} (${step.op}) needs model reasoning. Use the direct MCP tools for those decisions.`));

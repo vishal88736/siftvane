@@ -41,6 +41,12 @@ export async function callModel(config: AgentConfig, prompt: string, fetcher: ty
       wire = await post('https://api.anthropic.com/v1/messages', { model: config.model, max_tokens: maxTokens,
         messages: [{ role: 'user', content: prompt }] }, { 'x-api-key': config.key!, 'anthropic-version': '2023-06-01' });
       content = (wire.content ?? []).map((part) => part.text ?? '').join('');
+    } else if (config.provider === 'bedrock') {
+      // Bedrock Converse API with a Bedrock API key as Bearer token (no SigV4 signing needed).
+      wire = await post(config.endpoint! + '/model/' + encodeURIComponent(config.model) + '/converse', {
+        messages: [{ role: 'user', content: [{ text: prompt }] }], inferenceConfig: { maxTokens, temperature: 0.2 },
+      }, { Authorization: 'Bearer ' + config.key });
+      content = (wire.output?.message?.content ?? []).map((part) => part.text ?? '').join('');
     } else if (config.provider === 'ollama') {
       wire = await post(config.endpoint!.replace(/\/$/, '') + '/api/generate', { model: config.model, stream: false, prompt, format: options.ollamaSchema ?? 'json',
         options: { temperature: 0.2, num_predict: maxTokens } });
@@ -53,7 +59,7 @@ export async function callModel(config: AgentConfig, prompt: string, fetcher: ty
     }
     const match = /\{[\s\S]*\}/.exec(content.replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, ''));
     try {
-      return dropNulls(JSON.parse(match?.[0] ?? ''));
+      return dropNulls(parseModelJson(match?.[0] ?? ''));
     } catch {
       throw new PlannerFailure('PLANNER_OUTPUT_INVALID');
     }
@@ -64,6 +70,31 @@ export async function callModel(config: AgentConfig, prompt: string, fetcher: ty
     throw new PlannerFailure(status);
   } finally {
     options.record?.({ phase: options.phase ?? 'planning', status, usage: providerUsage(config, wire, Math.round(performance.now() - started)) });
+  }
+}
+
+/**
+ * JSON from a model. Many models put literal line breaks or tabs inside string values (invalid JSON), which would discard an
+ * otherwise good answer; those control characters are escaped and the text is parsed again. Nothing else is repaired.
+ */
+export function parseModelJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    let inString = false;
+    let escaped = false;
+    let repaired = '';
+    for (const char of text) {
+      if (inString && !escaped && char.charCodeAt(0) < 0x20) {
+        repaired += char === '\n' ? '\\n' : char === '\r' ? '\\r' : char === '\t' ? '\\t' : '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0');
+        continue;
+      }
+      if (char === '"' && !escaped) inString = !inString;
+      escaped = inString && !escaped && char === '\\';
+      repaired += char;
+    }
+    if (repaired === text) throw error;
+    return JSON.parse(repaired);
   }
 }
 
@@ -88,6 +119,9 @@ const guidance = [
   '- Choose a label related to the user’s request. {{summary}} needs an earlier summarize step.',
   '- Email attachments come from mail.search rows (set include_attachments true) and are saved with drive.save_attachments from that step.',
   '  photos.extract reads Google Photos images only; use it only when the user mentions photos, pictures or screenshots.',
+  '- For a standing request to look after the inbox (answer clients or customers the way the owner does, follow the owner\'s personal rules,',
+  '  record disputes or requests, schedule meetings, ask the owner when unsure) use mail.search (recent mail, no keywords) then inbox.assist,',
+  '  with schedule_mode continuous. Do not add mail.draft_replies or calendar.schedule_meetings after it: inbox.assist already does both.',
   '- Do only what was asked. To find emails by meaning use mail.search "about" (e.g. the kind of email the user described); use keywords',
   '  only for exact words the user gave or that such emails must contain.',
 ].join('\n');

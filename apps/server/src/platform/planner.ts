@@ -86,7 +86,7 @@ export function planFromProgram(input: { program: GenericStep[]; name: string; s
     params: { program: valid, reasoning: input.reasoning?.slice(0, 1200) },
     steps: valid.map((entry) => step(entry.id, opService[entry.op], entry.op.replace('.', '_'), describeStep(entry).slice(0, 160),
       'from' in entry && entry.from ? [entry.from] : [],
-      entry.op === 'mail.draft_replies' || entry.op === 'mail.send' || entry.op === 'calendar.schedule_meetings' ? 2 : 0)),
+      entry.op === 'mail.draft_replies' || entry.op === 'mail.send' || entry.op === 'calendar.schedule_meetings' || entry.op === 'inbox.assist' ? 2 : 0)),
   };
   return { name: input.name.slice(0, 80), plan: workflowPlanSchema.parse(plan), services, scheduleMode: input.scheduleMode };
 }

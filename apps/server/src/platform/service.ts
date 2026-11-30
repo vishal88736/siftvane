@@ -7,6 +7,11 @@ import type { InboxStore } from '../inbox/store.js';
 import type { WorkspaceRegistry } from '../workspace/registry.js';
 import type { PlannerCall } from './llmPlanner.js';
 import type { WorkflowPlan } from './planner.js';
+import { KnowledgeBase } from './knowledge.js';
+import { SandboxNotionClient, type NotionClient } from '../workspace/notion.js';
+import type { McpDirectory } from './directory.js';
+import type { ToolRegistry } from './tools.js';
+import { SkillBook } from './skills.js';
 
 export const services = ['gmail', 'calendar', 'drive', 'docs', 'sheets', 'photos'] as const;
 export type Service = (typeof services)[number];
@@ -77,6 +82,14 @@ export interface LogEntry {
   created_at: string;
 }
 
+export interface PersonalRule {
+  id: string;
+  title: string;
+  instruction: string;
+  enabled: boolean;
+  updated_at: string;
+}
+
 export interface PlatformEvent {
   type: 'agent.created' | 'agent.switched' | 'agent.updated' | 'log.appended' | 'artifact.updated' | 'recipe.updated';
   user_id: string;
@@ -99,8 +112,23 @@ function decodeAgent(row: Record<string, unknown>): AgentRecord {
 
 /** System of record for users, persistent agents, agent switches, execution logs, and Workspace artifacts. */
 export class PlatformService extends EventEmitter {
+  /** Answered emails and owner answers that agents retrieve when handling new mail. */
+  readonly knowledge: KnowledgeBase;
+  /** Set when a Notion integration is configured; live agents report NOTION_NOT_CONNECTED otherwise. */
+  liveNotion: NotionClient | null = null;
+  readonly sandboxNotion: SandboxNotionClient;
+  /** Recorded workflows exported as SKILL.md files for other agents. */
+  readonly skills: SkillBook;
+  /** The owner's custom webhook tools and MCP servers (set at startup). */
+  tools: ToolRegistry | null = null;
+  /** Apps the owner can connect, from the MCP Registry (set at startup). */
+  directory: McpDirectory | null = null;
+
   constructor(private readonly store: InboxStore, private readonly users: DatabaseSync, readonly registry: WorkspaceRegistry) {
     super();
+    this.knowledge = new KnowledgeBase(store.sqlite);
+    this.sandboxNotion = new SandboxNotionClient(store.sqlite);
+    this.skills = new SkillBook(store.sqlite);
     this.setMaxListeners(100);
     const columns = new Set((users.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map((column) => column.name));
     for (const [name, type] of [['active_agent_id', 'TEXT'], ['default_inbox_id', "TEXT NOT NULL DEFAULT 'sandbox'"], ['created_at', 'TEXT'], ['last_seen_at', 'TEXT']]) {
@@ -194,6 +222,44 @@ export class PlatformService extends EventEmitter {
         built_by='user', updated_at=excluded.updated_at, revision=behavior_profiles.revision+1`).run(inboxId, body, at);
     }
     return this.behaviorProfile(inboxId);
+  }
+
+  /** The Google address of a connected mailbox (null for the practice mailbox). */
+  ownerEmail(inboxId: string) {
+    if (inboxId === 'sandbox') return null;
+    const row = this.users.prepare('SELECT email FROM oauth_connections WHERE inbox_id=?').get(inboxId) as { email?: string } | undefined;
+    return row?.email ?? null;
+  }
+
+  notionFor(inboxId: string): NotionClient | null {
+    return inboxId === 'sandbox' ? this.sandboxNotion : this.liveNotion;
+  }
+
+  /** The owner's personal rules for a mailbox, in their chosen order. */
+  personalRules(inboxId: string, enabledOnly = false): PersonalRule[] {
+    const rows = this.store.sqlite.prepare('SELECT * FROM personal_rules WHERE inbox_id=? ORDER BY position, rowid').all(inboxId) as
+      Array<{ id: string; title: string; instruction: string; enabled: number; updated_at: string }>;
+    return rows.map((row) => ({ id: row.id, title: row.title, instruction: row.instruction, enabled: Boolean(row.enabled), updated_at: row.updated_at }))
+      .filter((rule) => !enabledOnly || rule.enabled);
+  }
+
+  /** Replaces the rule list. Rules keep their id when the caller passes it back, so approvals can cite a stable rule. */
+  setPersonalRules(inboxId: string, rules: Array<{ id?: string; title: string; instruction: string; enabled?: boolean }>) {
+    const at = now();
+    const previous = new Map(this.personalRules(inboxId).map((rule) => [rule.id, rule]));
+    this.store.transaction(() => {
+      this.store.sqlite.prepare('DELETE FROM personal_rules WHERE inbox_id=?').run(inboxId);
+      const insert = this.store.sqlite.prepare('INSERT INTO personal_rules (id,inbox_id,title,instruction,enabled,position,updated_at) VALUES (?,?,?,?,?,?,?)');
+      rules.slice(0, 30).forEach((rule, position) => {
+        const title = rule.title.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 80);
+        const instruction = rule.instruction.replace(/\r\n?/g, '\n').trim().slice(0, 1200);
+        if (!title || !instruction) return;
+        const old = rule.id ? previous.get(rule.id) : undefined;
+        const changed = !old || old.title !== title || old.instruction !== instruction || old.enabled !== (rule.enabled ?? true);
+        insert.run(old ? old.id : randomUUID(), inboxId, title, instruction, rule.enabled === false ? 0 : 1, position, changed ? at : old.updated_at);
+      });
+    });
+    return this.personalRules(inboxId);
   }
 
   createAgent(input: {

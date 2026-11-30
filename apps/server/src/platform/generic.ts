@@ -28,7 +28,7 @@ export const genericStepSchema = z.discriminatedUnion('op', [
     include_attachments: z.boolean().default(false), limit: z.number().int().min(1).max(50).default(25) }).strict(),
   z.object({ id, op: z.literal('mail.read_thread'), from }).strict(),
   z.object({ id, op: z.literal('calendar.check_availability'), from: from.optional(), start: text(80), end: text(80) }).strict(),
-  z.object({ id, op: z.literal('calendar.create_event'), from: from.optional(), ...calendarFields }).strict(),
+  z.object({ id, op: z.literal('calendar.create_event'), from: from.optional(), ...calendarFields, meet: z.boolean().default(false) }).strict(),
   z.object({ id, op: z.literal('calendar.update_event'), from: from.optional(), event_id: text(180), ...calendarFields }).strict(),
   z.object({ id, op: z.literal('calendar.delete_event'), from: from.optional(), event_id: text(180) }).strict(),
   z.object({ id, op: z.literal('branch'), from, condition: text(200), when: z.enum(['match', 'otherwise']) }).strict(),
@@ -60,6 +60,7 @@ export const genericStepSchema = z.discriminatedUnion('op', [
     time_utc: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default('09:00'),
     time_local: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional() }).strict(),
   z.object({ id, op: z.literal('calendar.schedule_meetings'), from }).strict(),
+  z.object({ id, op: z.literal('inbox.assist'), from }).strict(),
   z.object({ id, op: z.literal('mail.label'), from, label: z.string().regex(/^(?:SIFTVANE|CLAM)_[A-Z][A-Z0-9_]{1,30}$/) }).strict(),
   z.object({ id, op: z.literal('mail.draft_replies'), from, subject: text(150), body: template }).strict(),
   z.object({ id, op: z.literal('mail.send'), to: z.array(z.string().email().max(254)).min(1).max(5), subject: text(150), body: template,
@@ -82,7 +83,7 @@ export const opService: Record<GenericStep['op'], 'gmail' | 'calendar' | 'drive'
   'calendar.update_event': 'calendar', 'calendar.delete_event': 'calendar', branch: 'system',
   'mail.search': 'gmail', 'photos.extract': 'photos', filter: 'system', summarize: 'system', 'drive.folder': 'drive',
   'drive.save_attachments': 'drive', 'drive.save_text': 'drive', 'sheets.append': 'sheets', 'sheets.upsert': 'sheets', 'docs.write': 'docs',
-  'calendar.reminders': 'calendar', 'calendar.schedule_meetings': 'calendar', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
+  'calendar.reminders': 'calendar', 'calendar.schedule_meetings': 'calendar', 'inbox.assist': 'gmail', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
   extract: 'system', classify: 'system', 'drive.find': 'drive', 'drive.read': 'drive', 'sheets.read': 'sheets',
 };
 
@@ -98,6 +99,8 @@ export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number]
     case 'photos.extract': return ['photos:read'];
     case 'calendar.reminders': return ['calendar:propose'];
     case 'calendar.schedule_meetings': return ['mail:read', 'mail:send', 'calendar:propose'];
+    // Meeting offers, records and sends are checked against the token's scopes when the assistant reaches them.
+    case 'inbox.assist': return ['mail:read', 'mail:draft'];
     case 'drive.save_attachments': return ['mail:read', 'attachment:extract', 'workspace:write'];
     case 'drive.folder': case 'drive.save_text': case 'sheets.append': case 'docs.write': return ['workspace:write'];
     case 'drive.find': case 'drive.read': case 'sheets.read': return ['workspace:read'];
@@ -131,6 +134,7 @@ export function describeStep(step: GenericStep): string {
     case 'docs.write': return `Write "${step.heading}" in doc "${step.title}"`;
     case 'calendar.reminders': return `Add calendar reminders on each ${step.date_field}`;
     case 'calendar.schedule_meetings': return 'Check availability, propose free times, and queue confirmed Google Meet invitations';
+    case 'inbox.assist': return 'Triage each email, apply personal rules and past answers, and ask the owner when unsure (Tier 2 approval)';
     case 'mail.label': return `Label matching mail ${step.label}`;
     case 'mail.draft_replies': return 'Draft replies to each sender (Tier 2 approval)';
     case 'mail.send': return `Email ${step.to.join(', ')} (allowlist or Tier 2 approval)`;
@@ -145,7 +149,7 @@ export const opCatalogForPrompt = [
   'sheets.read {title? | from: a drive.find step, tab?, limit?} -> one row per spreadsheet row of the best-matching sheet, fields named after the header row (snake_case)',
   'mail.read_thread {from: email rows} attaches screened thread context to each input row.',
   'calendar.check_availability {from?, start, end} reads availability for two ISO instants. Its rows have start, end, time_zone, available (yes/no) and busy_intervals.',
-  'calendar.create_event {from?, title, start, end, guests?, kind?, flexible?} proposes a Calendar event; start/end are ISO instants.',
+  'calendar.create_event {from?, title, start, end, guests?, kind?, flexible?, meet?} proposes a Calendar event; start/end are ISO instants. meet: true adds a Google Meet link and sends the guests an invitation that contains it (only when the user asks for a Meet, video call or online meeting).',
   'calendar.update_event {from?, event_id, title, start, end, guests?, kind?, flexible?} proposes changes to one existing event.',
   'calendar.delete_event {from?, event_id} proposes deleting one existing event.',
   'branch {from, condition, when: match|otherwise} routes rows by model judgment. Use the same condition and input for complementary branches.',
@@ -162,6 +166,7 @@ export const opCatalogForPrompt = [
   'drive.folder {path[]}', 'drive.save_attachments {from: a mail.search step, folder[]}', 'drive.save_text {folder[], name(.md|.txt|.csv), content, from?}',
   'calendar.reminders {from, date_field, title, time_local?} (personal reminders in the calendar’s local time; a time in the date field takes priority)',
   'calendar.schedule_meetings {from: email rows} (checks availability, drafts offers, and queues Calendar invitations with Google Meet after confirmation; returns only the non-meeting emails for later mail.draft_replies)',
+  'inbox.assist {from: email rows} (the business inbox assistant: skips noise, answers like the owner did for similar emails, applies the owner\'s personal rules (verify, then record in Notion or Sheets, schedule meetings, reply), and asks the owner in the Approval Inbox when the knowledge base or the rules do not settle an email; owner answers are learned. Returns the emails it left alone)',
   'mail.label {from, label: SIFTVANE_UPPER_SNAKE}',
   'mail.draft_replies {from, subject, body} (drafts a reply to each row sender; in AI mode each reply is written for its email from the user\'s business profile, with body as guidance; always needs approval)',
   'mail.send {to[] (only addresses the user wrote), subject, body, from?} (sent once per distinct content; non-allowlisted recipients need approval)',
@@ -177,7 +182,7 @@ const opAliases: Record<string, GenericStep['op']> = Object.fromEntries((Object.
 const allowedKeys: Record<GenericStep['op'], string[]> = {
   'mail.read_thread': ['from'], branch: ['from', 'condition', 'when'],
   'calendar.check_availability': ['from', 'start', 'end'],
-  'calendar.create_event': ['from', 'title', 'start', 'end', 'guests', 'kind', 'flexible'],
+  'calendar.create_event': ['from', 'title', 'start', 'end', 'guests', 'kind', 'flexible', 'meet'],
   'calendar.update_event': ['from', 'event_id', 'title', 'start', 'end', 'guests', 'kind', 'flexible'],
   'calendar.delete_event': ['from', 'event_id'],
   'mail.search': ['about', 'keywords', 'from_contains', 'subject_contains', 'newer_than_days', 'include_attachments', 'limit'], 'photos.extract': ['category', 'limit'],
@@ -187,7 +192,7 @@ const allowedKeys: Record<GenericStep['op'], string[]> = {
   'drive.save_text': ['folder', 'name', 'content', 'from'], 'sheets.append': ['from', 'title', 'tab', 'columns', 'folder'],
   'sheets.upsert': ['from', 'title', 'tab', 'key_column', 'columns', 'folder'],
   'docs.write': ['title', 'heading', 'content', 'from', 'folder', 'mode'], 'calendar.reminders': ['from', 'date_field', 'title', 'time_utc', 'time_local'],
-  'calendar.schedule_meetings': ['from'],
+  'calendar.schedule_meetings': ['from'], 'inbox.assist': ['from'],
   'mail.label': ['from', 'label'], 'mail.draft_replies': ['from', 'subject', 'body'], 'mail.send': ['to', 'subject', 'body', 'from'],
 };
 const clamp = (value: unknown, min: number, max: number) => {
@@ -207,7 +212,7 @@ const asFolder = (value: unknown) => {
  * - outbound recipients must be addresses the user wrote. Invalid steps are reported.
  */
 const sideEffects = new Set<GenericStep['op']>(['drive.folder', 'drive.save_attachments', 'drive.save_text',
-  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'mail.label', 'mail.draft_replies', 'mail.send', 'calendar.create_event', 'calendar.update_event', 'calendar.delete_event']);
+  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'inbox.assist', 'mail.label', 'mail.draft_replies', 'mail.send', 'calendar.create_event', 'calendar.update_event', 'calendar.delete_event']);
 
 export function sideEffectOperation(step: unknown) {
   if (!step || typeof step !== 'object') return undefined;
@@ -239,7 +244,7 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     if (!op) { issues.push(`step ${index + 1}: unknown op "${String(source.op)}"`); return; }
     const step: Record<string, unknown> = { op };
     for (const name of allowedKeys[op]) if (source[name] !== undefined && source[name] !== null && typeof source[name] !== 'boolean' ||
-      (['include_attachments', 'exists', 'flexible'].includes(name)) && typeof source[name] === 'boolean') step[name] = source[name];
+      (['include_attachments', 'exists', 'flexible', 'meet'].includes(name)) && typeof source[name] === 'boolean') step[name] = source[name];
     let id = String(source.id ?? `${op.split('.').pop()}_${index + 1}`).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '').slice(0, 24) || `step_${index + 1}`;
     const baseId = id;
     for (let suffix = 2; ids.has(id); suffix++) id = baseId.slice(0, 20) + '_' + suffix;
@@ -345,7 +350,7 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
       Object.assign(step, { op: 'classify', condition });
     }
     // Data-flow repair: attachment saving, labels, and replies need email rows, not photo or empty rows.
-    if (['drive.save_attachments', 'mail.label', 'mail.draft_replies', 'calendar.schedule_meetings'].includes(op) && kinds.get(String(step.from)) !== 'mail') {
+    if (['drive.save_attachments', 'mail.label', 'mail.draft_replies', 'calendar.schedule_meetings', 'inbox.assist'].includes(op) && kinds.get(String(step.from)) !== 'mail') {
       const mail = [...kinds.entries()].reverse().find(([, kind]) => kind === 'mail')?.[0];
       if (!mail) { issues.push(`step "${id}" (${op}) needs email rows from a mail.search step`); return; }
       step.from = mail;
