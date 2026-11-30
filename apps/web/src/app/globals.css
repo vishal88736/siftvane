@@ -1,66 +1,49 @@
+/* Hallmark · shape: app screen · genre: atmospheric · theme: Lumen (deal 1/3, seed email-assistant-console-where-bff7·9cca84a8·2026-11-29·r0) · redesign: restyle
+ * nav: kept (sidebar shell) · signature: the request composer, a blueprint well with one brass action · states: loading, empty, error, full (as the screens have them)
+ * axes: dark/roman-serif/warm · posture: restrained · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P4 H3 E4 S4 R4 V4 · weakest: H, controls keep sentence case so product names (Gmail, Notion) read correctly */
+/* Hallmark · waive 73 · the flagged text is clipped inside the behaviour document's own scroll area, not covered by the next section's header */
+/* Hallmark · waive 56 · .landing-header (About page) and .inbox-sidebar (app shell) are never on the same page */
+/* Hallmark · waive 38iii · Lumen's rose verb: "walk away from" on the About hero, once */
+/* Hallmark · answered lumen-lowercase · only page titles, the wordmark and the nav go lowercase; section heads, readouts and controls keep their casing (product names, and screen text that tests read) */
+@import "./tokens.css";
+@import "./base.css" layer(base);
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-/* Siftvane: a weathervane over the inbox. Cool mist and ink, one petrol accent for direction, sunlit amber only for "needs you". */
-[data-theme='dark'] {
-  color-scheme: dark;
-  --bg-canvas: #0b111e;
-  --bg-sidebar: #0f1627;
-  --bg-surface: #131b2e;
-  --bg-elevated: #1a2440;
-  --border-hairline: #25304a;
-  --siftvane-route: #4fd1c5;
-  --text-primary: #e8edf7;
-  --text-secondary: #9aa6bf;
-  --text-muted: #8591ab;
-  --accent: #4fd1c5;
-  --accent-soft: #10302f;
-  --accent-allow-text: #4fd1c5;
-  --accent-allow-bg: #10302f;
-  --accent-ask-text: #f2c063;
-  --accent-ask-bg: #33270f;
-  --accent-block-text: #f08a80;
-  --accent-block-bg: #3a1a1a;
-  --btn-primary-bg: #3cc6be;
-  --btn-primary-fg: #06201f;
-  --btn-primary-hover: #63d6cf;
-  --ink-panel: #172a4d;
-  --ink-panel-text: #eef2f7;
-  --ink-panel-muted: #a9b6d3;
-  --ink-panel-field: #0f1d38;
-  --shadow-bento: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 24px -16px rgba(0, 0, 0, 0.6);
-  --dot-color: rgba(232, 237, 247, 0.06);
-}
-
-:root:not([data-theme='dark']) {
-  color-scheme: light;
-  --bg-canvas: #eef2f7;
-  --bg-sidebar: #f8fafd;
-  --bg-surface: #ffffff;
-  --bg-elevated: #e7ecf4;
-  --border-hairline: #d8dfea;
-  --siftvane-route: #0d6e6e;
-  --text-primary: #16203a;
-  --text-secondary: #5a6680;
-  --text-muted: #6d7891;
-  --accent: #0d6e6e;
-  --accent-soft: #dcf0ee;
-  --accent-allow-text: #0d6e6e;
-  --accent-allow-bg: #dcf0ee;
-  --accent-ask-text: #85570a;
-  --accent-ask-bg: #fdf0d2;
-  --accent-block-text: #b3261e;
-  --accent-block-bg: #fbe7e5;
-  --btn-primary-bg: #0d6e6e;
-  --btn-primary-fg: #ffffff;
-  --btn-primary-hover: #0a5c5c;
-  --ink-panel: #16203a;
-  --ink-panel-text: #eef2f7;
-  --ink-panel-muted: #a7b2c9;
-  --ink-panel-field: #202c4a;
-  --shadow-bento: 0 1px 2px rgba(22, 32, 58, 0.05), 0 10px 24px -18px rgba(22, 32, 58, 0.25);
-  --dot-color: rgba(22, 32, 58, 0.1);
+/* The app's own token names, kept so every component follows the theme. Both drops (night and day) switch underneath. */
+:root {
+  --bg-canvas: var(--color-paper);
+  --bg-sidebar: var(--color-paper-2);
+  --bg-surface: var(--color-paper-2);
+  --bg-elevated: var(--color-paper-3);
+  --border-hairline: var(--color-rule);
+  --siftvane-route: var(--color-accent);
+  --text-primary: var(--color-ink);
+  --text-secondary: var(--color-ink-2);
+  --text-muted: var(--color-muted);
+  --accent: var(--color-accent);
+  --accent-soft: var(--tint-accent);
+  --accent-allow-text: var(--color-live);
+  --accent-allow-bg: var(--tint-live);
+  --accent-ask-text: var(--color-attention);
+  --accent-ask-bg: var(--tint-attention);
+  --accent-block-text: var(--color-error);
+  --accent-block-bg: var(--tint-error);
+  --btn-primary-bg: var(--color-accent);
+  --btn-primary-fg: var(--color-accent-ink);
+  --btn-primary-hover: color-mix(in oklab, var(--color-accent) 88%, var(--color-ink));
+  --ink-panel: var(--color-paper-2);
+  --ink-panel-text: var(--color-ink);
+  --ink-panel-muted: var(--color-ink-2);
+  --ink-panel-field: var(--color-paper);
+  --shadow-bento: none;
+  --dot-color: var(--rule-blueprint);
+  --mask-solid: oklch(0% 0 0);
+  --scrim: color-mix(in oklab, var(--color-paper) 70%, oklch(0% 0 0 / 0.6));
+  --shadow-mark: oklch(4% 0.02 290 / 0.35);
 }
 
 * {
@@ -71,7 +54,7 @@ html,
 body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: 'Instrument Sans', 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-body);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -122,8 +105,8 @@ body {
 .dot-grid-stage {
   background-image: radial-gradient(var(--dot-color) 1px, transparent 1px);
   background-size: 16px 16px;
-  -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, #000 45%, transparent 100%);
-  mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, #000 45%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, var(--mask-solid) 45%, transparent 100%);
+  mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, var(--mask-solid) 45%, transparent 100%);
 }
 
 @keyframes row-slide-in {
@@ -165,7 +148,7 @@ body {
 }
 
 .landing [id] {
-  scroll-margin-top: calc(var(--landing-header-height) + 1rem);
+  scroll-margin-top: calc(var(--landing-header-height) + var(--space-md));
 }
 
 .landing-skip {
@@ -173,7 +156,7 @@ body {
   top: 0.75rem;
   left: 0.75rem;
   z-index: 60;
-  padding: 0.6rem 1rem;
+  padding: var(--space-sm) var(--space-md);
   border-radius: 0.5rem;
   background: var(--btn-primary-bg);
   color: var(--btn-primary-fg);
@@ -205,7 +188,7 @@ body {
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   min-height: var(--landing-header-height);
-  gap: 1rem;
+  gap: var(--space-md);
 }
 
 .landing-header-inner > :last-child {
@@ -215,9 +198,9 @@ body {
 .landing-nav {
   display: flex;
   align-items: center;
-  gap: clamp(1rem, 3vw, 2.25rem);
+  gap: clamp(var(--space-md), 3vw, 2.25rem);
   font-size: 0.8125rem;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
@@ -231,11 +214,9 @@ body {
 .landing-label,
 .landing-badge,
 .landing-rail {
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
-  font-size: 0.6875rem;
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
   font-weight: 500;
-  letter-spacing: 0.075em;
-  text-transform: uppercase;
 }
 
 .landing-label {
@@ -251,7 +232,7 @@ body {
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: var(--space-xs);
   padding: 0.35rem 0.7rem;
   border: 1px solid var(--border-hairline);
   border-radius: 999px;
@@ -292,16 +273,16 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.5rem;
+  gap: var(--space-xs);
   min-height: 2.65rem;
   border: 1px solid transparent;
   border-radius: 0.65rem;
   font-size: 0.8125rem;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .landing-button {
-  padding: 0.65rem 1rem;
+  padding: var(--space-sm) var(--space-md);
 }
 
 .landing-icon-button {
@@ -407,7 +388,7 @@ body {
 }
 
 .landing-hero::before {
-  mask-image: radial-gradient(ellipse 78% 70%, #000 22%, transparent 80%);
+  mask-image: radial-gradient(ellipse 78% 70%, var(--mask-solid) 22%, transparent 80%);
 }
 
 .landing-hero {
@@ -431,7 +412,7 @@ body {
   position: relative;
   width: clamp(11rem, 26vw, 16rem);
   aspect-ratio: 256 / 200;
-  margin-block: 1rem 0.55rem;
+  margin-block: var(--space-md) var(--space-xs);
   color: var(--siftvane-route);
 }
 
@@ -445,20 +426,45 @@ body {
   position: relative;
   width: 50%;
   height: auto;
-  filter: drop-shadow(0 12px 20px rgba(19, 42, 52, 0.22));
+  filter: drop-shadow(0 12px 20px var(--shadow-mark));
+}
+
+.landing h1,
+.landing h2,
+.landing h3 {
+  font-family: var(--font-display);
+  font-weight: 400;
+  letter-spacing: var(--tracking-display);
+}
+
+.landing-hero h1 {
+  text-transform: lowercase;
 }
 
 .landing-hero h1 {
   max-width: 54rem;
-  font-size: clamp(2.7rem, 6.7vw, 4.9rem);
-  font-weight: 800;
-  letter-spacing: -0.045em;
-  line-height: 1.04;
+  font-size: clamp(3.2rem, 8vw, 6rem);
+  line-height: 0.98;
   text-wrap: balance;
 }
 
+/* Lumen's one rose verb, in the hero only; its underline draws in once. */
 .landing-hero h1 span {
-  color: var(--accent-allow-text);
+  display: inline-block;
+  color: var(--color-accent-2);
+}
+
+.landing-hero h1 span::after {
+  content: '';
+  display: block;
+  height: var(--rule-hair);
+  background: currentColor;
+  transform-origin: left;
+  animation: verb-draw var(--dur-long) var(--ease-out) both;
+}
+
+@keyframes verb-draw {
+  from { transform: scaleX(0); }
 }
 
 @media (min-width: 64rem) {
@@ -524,7 +530,7 @@ body {
 .landing-section-heading h2 {
   margin-top: 0.6rem;
   font-size: clamp(1.9rem, 4.4vw, 3.35rem);
-  font-weight: 800;
+  font-weight: 500;
   letter-spacing: -0.04em;
   line-height: 1.13;
   text-wrap: balance;
@@ -541,7 +547,7 @@ body {
 .landing-story-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr);
-  gap: 1rem;
+  gap: var(--space-md);
 }
 
 .landing-select {
@@ -564,15 +570,15 @@ body {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: var(--space-md);
   isolation: isolate;
   min-height: 15rem;
   overflow: hidden;
-  padding: clamp(1.25rem, 4vw, 2.5rem);
+  padding: clamp(var(--space-md), 4vw, var(--space-xl));
 }
 
 .landing-stage::before {
-  mask-image: linear-gradient(90deg, transparent 30%, #000);
+  mask-image: linear-gradient(90deg, transparent 30%, var(--mask-solid));
 }
 
 .landing-stage-copy {
@@ -582,7 +588,7 @@ body {
 .landing-stage h3,
 .landing-safety-panel h3 {
   font-size: clamp(1.2rem, 2.5vw, 1.75rem);
-  font-weight: 800;
+  font-weight: 500;
   letter-spacing: -0.04em;
   line-height: 1.25;
 }
@@ -612,7 +618,7 @@ body {
 .landing-pipeline-card {
   min-width: 0;
   min-height: 14.75rem;
-  padding: clamp(1rem, 3vw, 1.75rem);
+  padding: clamp(var(--space-md), 3vw, 1.75rem);
   scroll-snap-align: start;
 }
 
@@ -623,7 +629,7 @@ body {
 .landing-pipeline-card h3 {
   margin-block: 0.42rem 0.6rem;
   font-size: 1.13rem;
-  font-weight: 800;
+  font-weight: 500;
   letter-spacing: -0.035em;
 }
 
@@ -644,7 +650,7 @@ body {
   gap: 0.45rem;
   color: var(--text-secondary);
   font-size: 0.8rem;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .landing-text-link:hover {
@@ -658,7 +664,7 @@ body {
 }
 
 .landing-safety::before {
-  mask-image: radial-gradient(ellipse 80% 80%, #000, transparent 80%);
+  mask-image: radial-gradient(ellipse 80% 80%, var(--mask-solid), transparent 80%);
 }
 
 .landing-safety kbd {
@@ -673,10 +679,10 @@ body {
   display: grid;
   grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.5fr);
   align-items: center;
-  gap: clamp(1rem, 4vw, 2.5rem);
+  gap: clamp(var(--space-md), 4vw, var(--space-xl));
   max-width: 52rem;
   margin-inline: auto;
-  padding: clamp(1.15rem, 4vw, 2.5rem);
+  padding: clamp(var(--space-md), 4vw, var(--space-xl));
 }
 
 @media (min-width: 91rem) {

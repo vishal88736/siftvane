@@ -5,8 +5,9 @@ const config: Config = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"Plus Jakarta Sans"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
-        mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+        sans: ['var(--font-body)'],
+        mono: ['var(--font-outlier)'],
+        display: ['var(--font-display)'],
       },
       colors: {
         canvas: 'var(--bg-canvas)',

@@ -332,7 +332,7 @@ export function AgentsView({ data, revision, inboxId, onTrace, onError }: {
                   onClick={() => void control(`agents/${agent.id}/resume`)}><Play size={14} /> Resume</button>}
               {agent.workflow_plan.template === 'generic' && agent.workflow_plan.params?.program?.[0]?.op === 'mail.search' && agent.run_count > 0 &&
                 agent.state.last_error == null && agent.status !== 'archived' &&
-                !agent.workflow_plan.params.program.some((step) => step.op === 'calendar.schedule_meetings') &&
+                !agent.workflow_plan.params.program.some((step) => step.op === 'calendar.schedule_meetings' || step.op === 'inbox.assist') &&
                 <button type="button" className="inbox-button" disabled={busy} data-testid="teach-from-agent"
                   title="Save how this agent did the job as a recipe that runs with no model call"
                   onClick={() => void control('', undefined, () => teachRecipe(agent.id))}><GraduationCap size={14} /> Teach as recipe</button>}

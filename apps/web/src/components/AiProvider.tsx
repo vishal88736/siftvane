@@ -4,15 +4,16 @@ import { BrainCircuit, CircleCheck, CircleX } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Section } from './Section';
 
-type Provider = 'off' | 'gemini' | 'openai' | 'anthropic' | 'groq' | 'ollama';
+type Provider = 'off' | 'gemini' | 'openai' | 'anthropic' | 'groq' | 'bedrock' | 'ollama';
 type View = { source: 'website' | 'environment'; provider: Provider | 'local'; model: string | null; endpoint: string | null; has_key: boolean;
   suggestions: Record<Exclude<Provider, 'off'>, string[]> };
 
 const names: Record<Provider, string> = {
-  off: 'No AI (fixed workflows only)', gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic Claude', groq: 'Groq', ollama: 'Ollama (runs on this computer)',
+  off: 'No AI (fixed workflows only)', gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic Claude', groq: 'Groq', bedrock: 'Amazon Bedrock', ollama: 'Ollama (runs on this computer)',
 };
 const keyHelp: Partial<Record<Provider, string>> = {
   gemini: 'aistudio.google.com → Get API key', openai: 'platform.openai.com → API keys', anthropic: 'console.anthropic.com → API keys', groq: 'console.groq.com → API keys',
+  bedrock: 'AWS console → Amazon Bedrock → API keys (region from AWS_REGION on the server)',
 };
 
 const call = async (method: string, path = '', body?: unknown) => {

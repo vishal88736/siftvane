@@ -7,10 +7,12 @@ import { Section } from './Section';
 type Behavior = { inbox_id: string; markdown: string; built_by: 'ai' | 'stats' | 'user' | null; source_count: number;
   built_at: string | null; updated_at: string | null; building: boolean; build_error?: string | null };
 
+const unreachable = 'Could not reach the Siftvane server. It may be restarting; this page retries on its own.';
 const call = async (method: string, path = '', body?: unknown) => {
+  // A network failure (server restarting) surfaces as a readable message instead of the browser's "Failed to fetch".
   const response = await fetch('/api/inbox/platform/behavior' + path, {
     method, cache: 'no-store', ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  });
+  }).catch(() => { throw new Error(unreachable); });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error === 'SIGN_IN_REQUIRED' ? 'Sign in with Google first.' : 'The request failed.');
   return data as Behavior;
@@ -57,12 +59,14 @@ export function BehaviorProfile() {
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
   const [status, setStatus] = useState('');
+  const [loadError, setLoadError] = useState('');
   const load = useCallback(async () => {
     try {
       const loaded = await call('GET');
       setProfile(loaded);
       setDraft((current) => editing ? current : loaded.markdown);
-    } catch (failure) { setStatus(failure instanceof Error ? failure.message : 'Could not load your behavior file.'); }
+      setLoadError('');
+    } catch (failure) { setLoadError(failure instanceof Error ? failure.message : 'Could not load your behavior file.'); }
   }, [editing]);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
@@ -87,8 +91,9 @@ export function BehaviorProfile() {
     link.click();
     URL.revokeObjectURL(link.href);
   };
-  const origin = profile?.built_by === 'ai' ? `written by the AI from ${profile.source_count} replies`
-    : profile?.built_by === 'stats' ? `counted from ${profile.source_count} replies`
+  const replies = (count: number) => `${count} ${count === 1 ? 'reply' : 'replies'}`;
+  const origin = profile?.built_by === 'ai' ? `written by the AI from ${replies(profile.source_count)}`
+    : profile?.built_by === 'stats' ? `counted from ${replies(profile.source_count)}`
       : profile?.built_by === 'user' ? 'edited by you' : '';
 
   return <Section icon={<UserRound size={18} />} title="How I handle my email" className="behavior-profile"
@@ -116,6 +121,10 @@ export function BehaviorProfile() {
         <MarkdownView text={profile.markdown} />
       </div> : <p className="block-note">No file yet. Use Rebuild after you’ve replied to a few emails.</p>}
     {profile?.build_error && <p role="alert" className="inbox-error">Could not learn from Gmail. {profile.build_error.replaceAll('_', ' ')}</p>}
+    {profile && !profile.building && profile.built_by !== 'user' && profile.source_count < 3 && profile.markdown &&
+      <p className="block-note">Learned from only {replies(profile.source_count)}: most of the mail you send starts a new conversation, so there are few
+        examples of how you answer people. Edit this file, or add Personal rules, to tell agents how to handle your mail.</p>}
+    {loadError && <p className="block-status" role="status">{loadError}</p>}
     {status && <p className="block-status" role="status">{status}</p>}
   </Section>;
 }

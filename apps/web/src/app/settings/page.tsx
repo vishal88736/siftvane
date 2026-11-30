@@ -6,6 +6,10 @@ import { useState } from 'react';
 import { AgentInboxes } from '../../components/AgentInboxes';
 import { BusinessProfile } from '../../components/BusinessProfile';
 import { BehaviorProfile } from '../../components/BehaviorProfile';
+import { KnowledgeBase } from '../../components/KnowledgeBase';
+import { PersonalRules } from '../../components/PersonalRules';
+import { AppsPointer } from '../../components/CustomTools';
+import { Skills } from '../../components/Skills';
 import { GoogleConnect } from '../../components/GoogleConnect';
 import { InboxTokenList } from '../../components/InboxTokenList';
 import { actionsGranted, authRequest, connectionStatus, GoogleAccountBar, useGoogleSession } from '../../components/GoogleSession';
@@ -53,11 +57,15 @@ export default function SettingsPage() {
   }
   return <main className="inbox-main settings-page">
     <Link className="back-link" href="/#home"><ArrowLeft size={16} /> Home</Link>
-    <header className="page-head"><h1>Profile</h1><p>Your Google account, email preferences, business profile, and MCP connection.</p></header>
+    <header className="page-head"><h1>Profile</h1><p>Your Google account, email habits, personal rules, business profile, knowledge base, and MCP connection.</p></header>
     {(error || accountError) && <p className="inbox-error" role="alert">{error || accountError}</p>}
     <GoogleConnect session={session} refresh={refresh} />
     <BehaviorProfile />
+    <PersonalRules />
+    <AppsPointer />
     <BusinessProfile />
+    <KnowledgeBase />
+    <Skills />
     <details className="profile-advanced">
       <summary><span className="block-icon" aria-hidden="true"><Wrench size={18} /></span>
         <span className="block-title"><strong>Advanced</strong><small>Manage linked accounts and your MCP connection.</small></span></summary>

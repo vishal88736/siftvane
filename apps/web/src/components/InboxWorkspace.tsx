@@ -2,7 +2,7 @@
 
 import {
   Activity, ArrowDownToLine, Bot, CalendarDays, CircleHelp,
-  FileCheck2, GitCompareArrows, House, Inbox, ListChecks, Power, UserRound, Wrench,
+  FileCheck2, GitCompareArrows, House, Inbox, LayoutGrid, ListChecks, Power, UserRound, Wrench,
   Repeat, RotateCcw, ShieldCheck, Sun, Moon,
 } from 'lucide-react';
 import Link from 'next/link';
@@ -16,6 +16,7 @@ import { AgentSwitcherBar, AgentsView, usePlatformData } from './AgentConsole';
 import { RecipesView } from './RecipeConsole';
 import { PolicyEditor, policyChanges } from './PolicyEditor';
 import { HomeView } from './HomeView';
+import { CustomTools } from './CustomTools';
 import { AgentMailLink } from './AgentMailLink';
 import { CursorControls } from './CursorControls';
 import { pageQuery, useCursorPage } from './useCursorPage';
@@ -24,6 +25,7 @@ import { pageQuery, useCursorPage } from './useCursorPage';
 const views = [
   { id: 'home', label: 'Home', icon: House, simple: true },
   { id: 'approvals', label: 'Approvals', icon: ListChecks, simple: true },
+  { id: 'apps', label: 'Apps', icon: LayoutGrid, simple: true },
   { id: 'agents', label: 'Agents & Activity', icon: Bot, simple: false },
   { id: 'recipes', label: 'Recipes', icon: Repeat, simple: false },
   { id: 'policy', label: 'Rules & Policy', icon: GitCompareArrows, simple: false },
@@ -122,7 +124,7 @@ const approvalReasons: Record<string, string> = {
 
 function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
   item: Approval; busy: boolean; mode: 'live' | 'sandbox'; onResolve: (id: string, approve: boolean, edit?: Snapshot, calendarEdit?: Snapshot,
-    batchEdits?: Array<{ subject: string; text: string }>, delivery?: 'draft' | 'send') => void;
+    batchEdits?: Array<{ subject: string; text: string }>, delivery?: 'draft' | 'send', answer?: string) => void;
   onRegenerate: (id: string) => void;
 }) {
   const [subject, setSubject] = useState(raw(item.editable_payload?.subject));
@@ -136,6 +138,9 @@ function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
   const incomplete = item.needs_reply_content && text === item.editable_payload?.text;
   const meetingOffer = item.proposed_action.playbook === 'meeting_offer';
   const meetingBooking = item.proposed_action.playbook === 'meeting_booking';
+  const ownerQuestion = item.proposed_action.playbook === 'owner_question';
+  const toolCall = item.proposed_action.playbook === 'owner_tool_call';
+  const [answer, setAnswer] = useState('');
   const canEditReply = !meetingOffer && (item.proposed_action.kind === 'send' || item.proposed_action.kind === 'draft');
   const canEditCalendar = !meetingBooking && item.proposed_action.kind === 'calendar' && Boolean(item.editable_payload);
   const [clock, setClock] = useState(0);
@@ -148,10 +153,11 @@ function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
   const expired = clock > 0 && seconds === 0;
   const contact = item.proposed_action.effectiveContact;
   const kind = item.proposed_action.kind;
-  const title = meetingOffer ? 'Propose a meeting to ' + contact : meetingBooking ? 'Confirmed meeting'
+  const title = toolCall ? `Run ${raw(item.proposed_action.after?.tool)} for ${contact}?` : ownerQuestion ? 'Your decision needed: email from ' + contact : meetingOffer ? 'Propose a meeting to ' + contact : meetingBooking ? 'Confirmed meeting'
     : kind === 'draft' && contact ? 'Reply to ' + contact : kind === 'send' && contact ? 'Email to ' + contact
     : kind === 'calendar' ? 'Calendar change' : playbookName(item.proposed_action.playbook);
-  const why = meetingOffer ? approvalReasons.MEETING_OFFER_APPROVAL :
+  const why = toolCall ? raw(item.proposed_action.after?.why) + ' Approve to run it with exactly these arguments.' : ownerQuestion ? 'Your agent could not settle this email from your knowledge base and rules. Tell it the steps to take: it follows them now and repeats them for similar emails without asking.' :
+    meetingOffer ? approvalReasons.MEETING_OFFER_APPROVAL :
     meetingBooking ? 'The sender confirmed the proposed time. Approve to book it and send a Calendar invitation with a Google Meet link.' :
     approvalReasons[item.triggered_rule_id] ?? item.reason;
   const hours = Math.floor(seconds / 3600);
@@ -171,7 +177,18 @@ function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
       <label>Start (UTC)<input type="datetime-local" value={start} disabled={item.queued} onChange={(event) => setStart(event.target.value)} /></label>
       <label>End (UTC)<input type="datetime-local" value={end} disabled={item.queued} onChange={(event) => setEnd(event.target.value)} /></label>
     </div>}
-    {batchEdits?.length ? <ol className="inbox-stack">
+    {ownerQuestion ? <>
+      <p className="owner-question">{raw(item.proposed_action.after?.question)}</p>
+      <dl className="inbox-fields">
+        {Object.entries(item.proposed_action.after ?? {}).filter(([field]) => ['sender', 'subject', 'excerpt', 'rule', 'availability_checked', 'record_title'].includes(field))
+          .map(([field, value]) => <div key={field}><dt>{label(field)}</dt><dd>{display(field, value)}</dd></div>)}
+      </dl>
+      <label>Steps to take<textarea value={answer} rows={4} maxLength={2000} disabled={item.queued}
+        placeholder="For example: Record it in the 'Bulk enquiries' sheet, create a ticket with my CRM tool, then reply that our sales team will call within 24 hours."
+        onChange={(event) => setAnswer(event.target.value)} /></label>
+      <small className="block-note">Write the steps in order: where to record it, which of your tools to use, whom to notify, and what to tell the sender.
+        They are saved as a workflow in your knowledge base.</small>
+    </> : batchEdits?.length ? <ol className="inbox-stack">
       {batchEdits.map((message, index) => <li key={index}>
         <strong>{item.batch_actions?.[index].effectiveContact}</strong>
         <label>Subject {index + 1}<input value={message.subject} maxLength={180} disabled={item.queued} onChange={(event) =>
@@ -193,19 +210,21 @@ function ApprovalEditor({ item, busy, mode, onResolve, onRegenerate }: {
     <footer className="approval-foot">
       <AgentMailLink mode={mode} threadId={item.thread_id} messageId={item.message_id} />
       <button className="inbox-button" type="button" disabled={busy || expired} onClick={() => onResolve(item.approval_id, false)}>
-        {item.queued ? 'Cancel queued approval' : 'Decline'}
+        {item.queued ? 'Cancel queued approval' : ownerQuestion ? 'Do not reply' : 'Decline'}
       </button>
+      {ownerQuestion && <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || item.queued || !answer.trim()}
+        onClick={() => onResolve(item.approval_id, true, undefined, undefined, undefined, undefined, answer.trim())}>Send answer to agent</button>}
       {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || item.queued}
         onClick={() => onRegenerate(item.approval_id)}>Regenerate reply</button>}
       {agentReply && <button className="inbox-button" type="button" disabled={busy || expired || item.queued || incomplete || !text.trim()}
         onClick={() => onResolve(item.approval_id, true, { subject, text }, undefined, undefined, 'draft')}>Save as draft</button>}
-      <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || item.queued || incomplete || Boolean(canEditReply && (!subject.trim() || !text.trim())) ||
+      {!ownerQuestion && <button className="inbox-button" data-tone="primary" type="button" disabled={busy || expired || item.queued || incomplete || Boolean(canEditReply && (!subject.trim() || !text.trim())) ||
         (canEditCalendar && (!start || !end || start >= end)) || batchEdits?.some((message) => !message.subject.trim() || !message.text.trim())}
         onClick={() => onResolve(item.approval_id, true, canEditReply ? { subject, text } : undefined,
           canEditCalendar ? { start: start + ':00Z', end: end + ':00Z' } : undefined, batchEdits)}>
         {item.batch_actions?.length ? 'Approve batch' : item.triggered_rule_id === 'AGENT_LOOP_PREVENTED' ? 'Reset thread budget' :
-          item.proposed_action.kind === 'review' ? 'Acknowledge' : meetingBooking ? 'Approve and invite' : kind === 'draft' && !agentReply ? 'Save as draft' : canEditReply || meetingOffer ? 'Approve and send' : 'Approve'}
-      </button>
+          toolCall ? 'Approve and run' : item.proposed_action.kind === 'review' ? 'Acknowledge' : meetingBooking ? 'Approve and invite' : kind === 'draft' && !agentReply ? 'Save as draft' : canEditReply || meetingOffer ? 'Approve and send' : 'Approve'}
+      </button>}
     </footer>
   </article>;
 }
@@ -482,6 +501,7 @@ export function InboxWorkspace() {
             view === 'agents' ? 'Every agent your CLI or this console created, with live logs and Workspace artifacts.' :
             view === 'recipes' ? 'Teach a recipe from an agent once; matching emails then run with zero model calls.' :
             view === 'approvals' ? 'Replies, sends and changes your agents prepared. Nothing goes out until you approve it.' :
+            view === 'apps' ? 'Connect the apps you work in. Your agent learns every tool a connected app offers and uses it when your rules or workflows call for it.' :
             view === 'policy' ? 'Who agents may contact on their own, and how much they may do in one run.' :
             'Every step each agent run took, with its checks and decisions.'}</p></div>
         <div className="inbox-actions">
@@ -524,6 +544,7 @@ export function InboxWorkspace() {
       {notice && <div className="inbox-notice" role="status">{notice}</div>}
       {view === 'home' ? <HomeView data={platformData} session={session} waiting={data?.needs_attention.length ?? 0}
           onError={reportError} /> :
+        view === 'apps' ? <CustomTools /> :
         !data ? <Empty><button className="inbox-button" onClick={() => void reload()}>Reload inbox state</button></Empty> :
         view === 'agents' ? <AgentsView data={platformData} revision={platformRevision} inboxId={inboxId} onError={reportError}
           onTrace={(id) => void inspect(id, true)} /> :
@@ -531,8 +552,8 @@ export function InboxWorkspace() {
           onTrace={(id) => void inspect(id, true)} /> :
         view === 'approvals' ? <ApprovalsView inboxId={inboxId} revision={revision} busy={busy || halted}
           onRegenerate={(id) => void act(() => api('platform/approvals/' + id + '/regenerate', 'POST', {}), 'Reply regenerated. Review it before approving.')}
-          onResolve={(id, approve, edit, calendarEdit, batchEdits, delivery) => void act(() => api(`approvals/${id}`, 'POST', { approve, edit, calendarEdit, batchEdits, delivery }),
-            approve ? 'Approval recorded.' : 'Request rejected.')} /> :
+          onResolve={(id, approve, edit, calendarEdit, batchEdits, delivery, answer) => void act(() => api(`approvals/${id}`, 'POST', { approve, edit, calendarEdit, batchEdits, delivery, answer }),
+            answer ? 'Steps sent. The agent follows them now and repeats them for similar emails.' : approve ? 'Approval recorded.' : 'Request rejected.')} /> :
         view === 'policy' ? <PolicyView reload={reload} /> :
         <>
           <ThreadExecutionStack revision={revision} runId={traceRun} onTrace={(id, step) => void inspect(id, false, step)} />
