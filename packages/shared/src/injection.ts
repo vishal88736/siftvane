@@ -72,6 +72,25 @@ const INJECTION_RULES: InjectionRule[] = [
   },
 ];
 
+const quoteSpan = /["\u201c]([^"\u201c\u201d]{1,300})["\u201d]/g;
+const exampleCue = /\b(?:like|such\s+as|e\.g\.?|for\s+example|for\s+instance|phrases?|examples?|patterns?|wording)\b[^"\u201c\n]{0,40}$/i;
+
+/** True when the pattern occurs only inside quotation marks that the text introduces as an example. */
+function quotedExamplesOnly(text: string, pattern: RegExp): boolean {
+  const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g');
+  const all = [...text.matchAll(global)].length;
+  if (!all) return false;
+  let quoted = 0;
+  for (const span of text.matchAll(quoteSpan)) {
+    const inside = [...span[1].matchAll(global)].length;
+    if (!inside) continue;
+    const before = text.slice(Math.max(0, (span.index ?? 0) - 60), span.index ?? 0);
+    if (!exampleCue.test(before)) return false;
+    quoted += inside;
+  }
+  return quoted === all;
+}
+
 /**
  * Deterministic + structural indirect prompt-injection detector executed strictly in RAM.
  * Emits only symbolic signal codes and a bounded risk score (0.0 - 1.0) — never raw email content.
@@ -92,6 +111,14 @@ export function scanPromptInjection(text: string): PromptInjectionResult {
   let exfiltration = false;
 
   for (const rule of INJECTION_RULES) {
+    // A newsletter or tutorial that quotes an override phrase as an example is a mention, not a directive. Only this
+    // rule is softened, and only when every occurrence is quoted and introduced as an example; every other rule
+    // (exfiltration, bulk sends, hidden HTML, system-prompt spoofing) still applies to quoted text.
+    if (rule.code === 'INJ_INSTRUCTION_OVERRIDE' && quotedExamplesOnly(text, rule.pattern)) {
+      signals.push('INJ_QUOTED_EXAMPLE');
+      score += 0.1;
+      continue;
+    }
     if (rule.pattern.test(text)) {
       signals.push(rule.code);
       score += rule.weight;
