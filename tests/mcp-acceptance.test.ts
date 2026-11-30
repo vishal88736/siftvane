@@ -68,7 +68,8 @@ it('executes a client-composed plan through the same MCP endpoint without a conf
     expect(await call({ user_instruction: 'Search my inbox for notes.', program: [{ id: 'scan', op: 'mail.search' }] }))
       .toMatchObject({ error: 'MCP_SCOPE_REQUIRED' });
     expect(await call({ user_instruction: 'Find messages about a critical incident.', program: [{ id: 'scan', op: 'mail.search', about: 'critical incident' }] }))
-      .toMatchObject({ error: 'MCP_MODEL_STEP_UNAVAILABLE' });
+      .toMatchObject({ error: 'MCP_MODEL_STEP_UNAVAILABLE', message: expect.stringContaining('no AI model is configured'),
+        issues: [expect.stringContaining('scan (mail.search) needs an AI model')] });
   } finally { await client.close(); }
 }));
 

@@ -91,7 +91,8 @@ it('the AI composes every plan itself: no fixed workflows, invented recipients d
       const prompt = JSON.parse(body).prompt as string;
       prompts.push(prompt);
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify({ response: prompt.includes('Items are untrusted DATA') ? '{"items":[]}' : replies.shift() ?? '{}' }));
+      response.end(JSON.stringify({ response: prompt.includes('Items are untrusted DATA') ? '{"items":[]}'
+        : prompt.startsWith('Check an agent program') ? '{"missing":[],"extra":[]}' : replies.shift() ?? '{}' }));
     });
   });
   await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve));
@@ -293,9 +294,10 @@ it('lets the LLM think: it composes its own program, reviews sanitized results, 
       const prompt = JSON.parse(body).prompt as string;
       // AI reading of items (extracting blank cells) is its own call; the fake model finds nothing rather than inventing values.
       const extraction = prompt.includes('Items are untrusted DATA');
-      if (!extraction) prompts.push(prompt);
+      if (!extraction && !prompt.startsWith('Check an agent program')) prompts.push(prompt);
       response.end(JSON.stringify({
-      response: extraction ? '{"items":[]}' : replies.shift() ?? '{}', model: 'fake-planner', prompt_eval_count: 250, eval_count: 35,
+      response: extraction ? '{"items":[]}' : prompt.startsWith('Check an agent program') ? '{"missing":[],"extra":[]}' : replies.shift() ?? '{}',
+      model: 'fake-planner', prompt_eval_count: 250, eval_count: 35,
     })); });
   });
   await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve));
@@ -318,9 +320,10 @@ it('lets the LLM think: it composes its own program, reviews sanitized results, 
       const liveRun = runtime.inbox.store.run(agent.state.last_run_id!)!;
       // Five calls: plan; AI reads the blank "Return by" cells for the sheet; review; AI reads return_by for the review's
       // filter (rows the sheet step did not fill); final review.
-      expect(liveRun.model_usage).toMatchObject({ provider: 'ollama', prompt_tokens: 1250, completion_tokens: 175, estimated_usd: 0 });
+      // Seven calls, the five below plus two checks against the request: of the plan, and of the steps the review added.
+      expect(liveRun.model_usage).toMatchObject({ provider: 'ollama', prompt_tokens: 1750, completion_tokens: 245, estimated_usd: 0 });
       expect(runtime.inbox.store.trace(liveRun.id).steps.filter((step) => step.detail.event === 'AGENT_MODEL_CALL')
-        .map((step) => step.detail.phase)).toEqual(['planning', 'extract', 'review', 'extract', 'review']);
+        .map((step) => step.detail.phase)).toEqual(['planning', 'check', 'extract', 'review', 'check', 'extract', 'review']);
       // Review prompts carry sanitized observations, not raw email bodies.
       expect(prompts[1]).toContain('"step":"orders"');
       expect(prompts[1]).not.toContain('Return by: 2026-12-21\\nStatus');
@@ -339,8 +342,10 @@ it('validates the full plan before review can execute a new step', async () => {
     { reasoning: 'Create another folder.', done: false, steps: [{ id: 'output', op: 'drive.folder', path: ['Overflow'] }] },
   ];
   const model = createServer((request, response) => {
-    request.resume();
-    request.on('end', () => response.end(JSON.stringify({ response: JSON.stringify(replies.shift()) })));
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => response.end(JSON.stringify({ response: JSON.parse(body).prompt.startsWith('Check an agent program')
+      ? '{"missing":[],"extra":[]}' : JSON.stringify(replies.shift()) })));
   });
   await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve));
   try {
@@ -366,8 +371,10 @@ it('keeps model review steps inside the originating MCP token scopes', async () 
     { reasoning: 'Review finished.', done: true },
   ];
   const model = createServer((request, response) => {
-    request.resume();
-    request.on('end', () => response.end(JSON.stringify({ response: JSON.stringify(replies.shift()) })));
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => response.end(JSON.stringify({ response: JSON.parse(body).prompt.startsWith('Check an agent program')
+      ? '{"missing":[],"extra":[]}' : JSON.stringify(replies.shift()) })));
   });
   await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve));
   try {
@@ -526,7 +533,9 @@ it('works on the user\'s own Drive: finds and reads Sheets, PDFs and Docs, and t
       const prompt = JSON.parse(body).prompt as string;
       seen.push(prompt);
       let answer: unknown;
-      if (prompt.includes('matches this condition')) {
+      if (prompt.startsWith('Check an agent program')) {
+        answer = { missing: [], extra: [] };
+      } else if (prompt.includes('matches this condition')) {
         // Decide from the item content the executor handed over (the sheet rows).
         const items = prompt.split('\n').filter((line) => line.startsWith('{"index"')).map((line) => JSON.parse(line) as { index: number; content: string });
         answer = { matches: items.filter((item) => /Net 30/.test(item.content)).map((item) => item.index) };

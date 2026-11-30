@@ -193,6 +193,10 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     expect(synced.text).toContain('Scan my email for daily invoices');
     expect(synced.text).toContain('Invoice Log');
     expect(synced.text).toMatch(/ALLOW TIER 0/);
+    expect(await page.evaluate<string[]>(`[...document.querySelectorAll('[data-testid="agent-workflow"][open] [data-testid="workflow-edge"]')]
+      .map((edge) => edge.dataset.from + '>' + edge.dataset.to)`)).toEqual(expect.arrayContaining([
+      '$start>invoices', 'invoices>log', 'invoices>summary', 'summary>doc',
+    ]));
 
     await page.evaluate(`(() => {
       const select = document.querySelector('[data-testid=agent-card] select');
@@ -263,9 +267,20 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     };
     const click = (selector: string) => page.evaluate(`(() => { const node = document.querySelector(${JSON.stringify(selector)});
       if (!node || node.disabled) return false; node.click(); return true; })()`);
-    const billing = await runtime.app.inject({ method: 'POST', url: '/api/inbox/platform/agents',
-      payload: { instruction: 'Find billing emails, put them in a tracker sheet with the amount and due date, and label them.' } });
-    const billingId = billing.json().agent_id as string;
+    await page.evaluate(`(() => {
+      const instruction = document.querySelector('#agent-instruction');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(instruction, 'Find billing emails, put them in a tracker sheet with the amount and due date, and label them.');
+      instruction.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await until('create button enabled', () => click('.agent-create button[type=submit]'), Boolean);
+    const billingId = await until('new workflow shown after form submission', () => page.evaluate<string>(`(() => {
+      const card = document.querySelector('[data-testid="agent-card"][data-active="true"]');
+      const diagram = card?.querySelector('[data-testid="agent-workflow"][open]');
+      return card?.querySelector('header strong')?.textContent === 'Billing Tracker' &&
+        diagram?.querySelector('[data-from="mail"][data-to="sheet"]') && diagram.querySelector('[data-from="mail"][data-to="label"]')
+        ? card.dataset.agentId : '';
+    })()`), Boolean);
     await until('billing agent completes', async () => runtime.platform.agent(billingId)!.status, (status) => status === 'completed');
     await until('Teach as recipe button', () => page.evaluate<boolean>(`Boolean([...document.querySelectorAll('[data-testid=agent-card]')]
       .find((card) => card.dataset.agentId === ${JSON.stringify(billingId)})?.querySelector('[data-testid=teach-from-agent]'))`), Boolean);
@@ -306,21 +321,43 @@ it.skipIf(!chromium)('streams CLI agent creation, switches, live logs, and artif
     expect(finished.text).toContain('0 tokens');
     await capture('recipe-mobile', 390, 2600, true);
 
+    // 4. An agent that stops on an error is announced on the page with a readable reason, and the alert can be dismissed.
+    const stopped = runtime.platform.agent(billingId)!;
+    runtime.platform.updateAgent(billingId, { status: 'paused', last_run_at: new Date().toISOString(),
+      state: { ...stopped.state, last_error: 'MAIL_NOT_FINISHED' } });
+    const alert = await until('failure alert', () => page.evaluate<string>(
+      `document.querySelector('[data-testid=agent-failure-alerts]')?.innerText ?? ''`), (text) => text.includes('stopped'));
+    expect(alert).toContain('Some emails could not be handled in this one-time run');
+    await page.evaluate(`[...document.querySelectorAll('[data-testid=agent-failure-alerts] button')].find((button) => button.textContent === 'Dismiss').click()`);
+    await until('failure alert dismissed', () => page.evaluate<boolean>(`Boolean(document.querySelector('[data-testid=agent-failure-alerts]'))`),
+      (present) => !present);
+
     if (shots) {
       await page.evaluate(`location.hash = 'agents'`);
+      await until('agents restored for screenshots', () => page.evaluate<boolean>(`Boolean(document.querySelector('.agent-create'))`), Boolean);
       await page.evaluate(`document.querySelector('[aria-label="Close preview"]')?.click()`);
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 2200, deviceScaleFactor: 1, mobile: false });
       await page.evaluate(`(() => { const select = [...document.querySelectorAll('select')].find((item) => [...item.options].some((option) => option.value === 'photos'));
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; setter.call(select, '');
-        select.dispatchEvent(new Event('change', { bubbles: true })); window.scrollTo(0, 0); })()`);
+        if (select) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          setter.call(select, '');
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        window.scrollTo(0, 0); })()`);
       await new Promise((resolve) => setTimeout(resolve, 800));
       for (const theme of ['light', 'dark']) {
         await page.evaluate(`document.documentElement.dataset.theme = '${theme}'`);
         const { data } = await page.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
         await writeFile(path.join(shots, `agents-${theme}.png`), Buffer.from(data, 'base64'));
       }
-      await page.evaluate(`[...document.querySelectorAll('[data-testid=artifact-card][data-service=google_sheet]')]
-        .find((card) => card.innerText.includes('Vendor') || card.innerText.includes('Siftvane Invoice Ledger')).querySelector('[data-testid=artifact-open]').click()`);
+      await until('invoice spreadsheet preview opens for screenshots', () => page.evaluate<boolean>(`(() => {
+        const card = [...document.querySelectorAll('[data-testid=artifact-card][data-service=google_sheet]')]
+          .find((entry) => entry.innerText.includes('Invoice Log'));
+        const button = card?.querySelector('[data-testid=artifact-open]');
+        if (!button) return false;
+        button.click();
+        return true;
+      })()`), Boolean);
       await new Promise((resolve) => setTimeout(resolve, 600));
       const { data } = await page.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
       await writeFile(path.join(shots, 'sheet-preview.png'), Buffer.from(data, 'base64'));

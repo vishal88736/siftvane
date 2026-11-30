@@ -451,6 +451,8 @@ it('runs isolated Gmail and Calendar MCP actions with verified read-back, rollba
     }
   })();
   try {
+    // Every connected client is told how to treat untrusted content, including not repeating codes found in it.
+    expect(client.getInstructions()).toMatch(/Do not repeat codes, passphrases/);
     const threads = await client.callTool({ name: 'list_threads' });
     expect(output(threads)[0].messages[0]).toMatchObject({ trust_level: 'untrusted_external', quarantined: false });
     const message = await client.callTool({ name: 'get_message', arguments: { message_id: 'source-message' } });
@@ -1153,11 +1155,13 @@ it('requires complete behavior-based replies and regenerates an existing pending
       const api = await test.api('/api/inbox/platform/agents', { instruction: 'Draft a reply to the meeting request, in my style, just once.' });
       expect(api.statusCode).toBe(200);
       const id = api.json().agent_id;
-      await expect.poll(() => ['completed', 'input_required'].includes(platform.agent(id)?.status ?? '')).toBe(true);
+      await expect.poll(() => ['completed', 'input_required', 'paused'].includes(platform.agent(id)?.status ?? '')).toBe(true);
       return platform.agent(id)!;
     };
     const failed = await run();
     expect(failed.state.pending_approvals).toEqual([]);
+    // A one-time agent whose reply could not be written says so instead of reporting completed.
+    expect(failed).toMatchObject({ status: 'paused', state: { last_error: 'MAIL_NOT_FINISHED' } });
     expect(platform.logs(failed.user_id, { agentId: failed.id })).toContainEqual(expect.objectContaining({
       policy_rule_id: 'REPLY_GENERATION_FAILED', verified: false,
     }));

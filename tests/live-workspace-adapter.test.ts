@@ -349,3 +349,30 @@ it('uses the Google Photos Picker: no reads before the user picks, then only pic
     store.close();
   }
 });
+
+it('creates a new Sheet when the owner trashed the one Siftvane made, instead of writing into the trashed file', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'siftvane-trashed-'));
+  const store = new InboxStore(':memory:');
+  try {
+    const google = fakeGoogle();
+    const registry = new WorkspaceRegistry(store.sqlite);
+    const adapter = new LiveGoogleWorkspaceAdapter({ api: google.api } as unknown as GoogleAccounts, 'inbox-1', registry, () => undefined, dir);
+    const signal = new AbortController().signal;
+    const key = 'u/sheet:Payables';
+    const state: WorkspaceState = { type: 'google_sheet', title: 'Payables', folder: null, tabs: [{ name: 'Rows', headers: ['Vendor'], rows: [['Inkwell']] }] };
+    const record = (externalId: string, url: string) => registry.upsert({ inboxId: 'inbox-1', key, userId: 'u', agentId: null, service: 'google_sheet',
+      title: 'Payables', externalId, url, parentKey: null, runId: null });
+    const first = await adapter.write(key, await adapter.read(key), state, signal);
+    record(first.externalId, first.url);
+    google.files.get(first.externalId)!.trashed = true;
+
+    expect(await adapter.read(key)).toBeNull();
+    const second = await adapter.write(key, null, state, signal);
+    record(second.externalId, second.url);
+    expect(second.externalId).not.toBe(first.externalId);
+    expect(canonicalJson(await adapter.read(key))).toBe(canonicalJson(verifiedState(state)));
+  } finally {
+    store.sqlite.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
