@@ -68,16 +68,78 @@ flowchart LR
 
 More in [How it works](docs/how-it-works.md).
 
-## Quick start
+## Setup guide
+
+### 1. Requirements
+
+- Node.js 22 or newer and pnpm 10 (`npm install -g pnpm`), or Docker
+- An AI provider: an API key for Amazon Bedrock, OpenAI, Anthropic, Gemini or Groq, or a local Ollama
+
+### 2. Install and run
 
 ```sh
-cp .env.example .env          # add an AI provider key (Bedrock, OpenAI, Anthropic, Gemini, Groq or Ollama)
+git clone https://github.com/vishal88736/clam.git && cd clam
+cp .env.example .env
 pnpm install --frozen-lockfile
 pnpm build
-pnpm dev                      # web on http://localhost:3000, API on :4000
+pnpm dev                      # website on http://localhost:3000, API on http://localhost:4000
 ```
 
-It starts with a practice mailbox, so you can try everything without connecting Google. Full setup, including Google, Notion and Docker, is in [Setup](docs/setup.md).
+Open http://localhost:3000. It starts with a **practice mailbox** (sample mail, calendar, Drive files and photos), so you can try everything before connecting a real account.
+
+With Docker instead: `make sandbox` (logs: `make logs`, stop: `make stop`). Docker runs the practice mailbox only.
+
+### 3. Choose the AI
+
+Set the provider in `.env`, or pick it later on **Profile → AI provider**:
+
+```sh
+SIFTVANE_LLM_PROVIDER=bedrock            # or openai, anthropic, gemini, groq, ollama
+SIFTVANE_LLM_MODEL=openai.gpt-oss-120b-1:0
+AWS_BEARER_TOKEN_BEDROCK=your-key        # or OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, OLLAMA_BASE_URL
+AWS_REGION=us-east-1
+```
+
+Without an AI provider no agent is created; Siftvane says so instead of falling back to a template. Larger models plan and judge noticeably better.
+
+### 4. Connect your Google account (optional)
+
+1. In [Google Cloud Console](https://console.cloud.google.com), enable the **Gmail, Calendar, Drive, Docs and Sheets APIs** (and **Photos Picker** for receipt photos).
+2. Configure the OAuth consent screen. While it is in *Testing*, add your Gmail address as a test user.
+3. Create an OAuth client of type **Web application** with the redirect URI `http://localhost:4000/api/auth/google/callback`.
+4. Add to `.env`, then restart `pnpm dev`:
+
+   ```sh
+   GOOGLE_CLIENT_ID=...
+   GOOGLE_CLIENT_SECRET=...
+   SIFTVANE_INBOX_LIVE=true
+   SIFTVANE_TOKEN_ENCRYPTION_KEY=...     # openssl rand -hex 32
+   SIFTVANE_SESSION_SECRET=...           # openssl rand -hex 32 (a different value)
+   ```
+
+5. On **Profile**, click **Connect Google**. One consent screen grants every service.
+
+### 5. Try it
+
+- Load a fictional demo shop with rules and a knowledge base: stop `pnpm dev`, run `pnpm demo:business`, start `pnpm dev` again, then follow the [demo script](docs/demo.md). Remove it with `pnpm demo:business --remove`.
+- Connect other apps (Notion, Slack, Linear, Stripe and about 30,000 more) on the **Apps** page.
+
+### 6. Check your install
+
+```sh
+pnpm typecheck && pnpm test
+```
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `AI_MODEL_UNAVAILABLE` when creating an agent | Check the API key and model name, or start Ollama (`ollama serve`) |
+| Google sign-in fails | The redirect URI in Google Cloud must match `GOOGLE_REDIRECT_URI` exactly, and your address must be a test user |
+| Google asks you to reconnect after a week | Normal for apps in *Testing*: click **Reconnect Google** |
+| Nothing happens for a new email | Open **Advanced → Agents & Activity**: the live log says what the agent decided and why |
+
+Every setting is listed with a comment in `.env.example`. More detail, including Notion and the other settings, is in [Setup](docs/setup.md).
 
 ## Documentation
 
