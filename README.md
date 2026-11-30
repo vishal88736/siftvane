@@ -45,6 +45,27 @@ Full read-write Drive and every Photos write or share scope are banned outright.
 - **How I handle my email (`behavior.md`).** Siftvane reads the emails you replied to (and the ones you left unanswered) and writes down which mail you answer and how you write: greeting, sign-off, length, typical answers, rules. Agents follow it when deciding what to reply to and how to word it. It is built automatically the first time you open Profile; edit it freely, download it, or rebuild it.
 - **Business profile.** The only facts agents may state when replying to customers (products, prices, hours, policies, links). Replies never invent anything that isn't written here.
 
+## Business inbox assistant
+
+For merchants, consultants and small businesses that deal with clients by email (quotes and orders, shipments and delivery exceptions, invoices and disputes), one agent can look after the inbox:
+
+> Look after my customer mail: follow my personal rules, answer like I do, and ask me when unsure.
+
+The planner composes `mail.search` → `inbox.assist` and keeps the agent running. For each new email the assistant:
+
+1. **Skips noise.** Automated senders are dropped without a model call; the model flags marketing, newsletters and mass outreach.
+2. **Finds similar past cases.** The **knowledge base** holds every email you answered (learned from sent mail) and every answer you gave an agent. BM25 retrieves candidates and the model re-ranks them, so replies follow how you actually answered similar requests.
+3. **Applies your personal rules.** Rules are plain-language instructions, for example *"When a client raises a dispute, verify it is genuine and feasible; if so, record it in Notion and acknowledge it"* or *"Consultants may book 30-minute sessions only on Tuesday 15:00–17:00; if those are full, ask me."* The model decides which rule applies and whether its checks pass; Siftvane then records the item (Notion or Google Sheets, read back to verify), schedules the meeting, or replies.
+4. **Asks you when it cannot settle an email.** A new kind of request, a failed or unclear check, or a meeting with no free slot in your allowed windows becomes a **Your decision needed** card in Approvals. Your answer drives the reply (or the meeting offer, overriding your usual availability) and is saved to the knowledge base, so the next similar email is handled without asking. *Do not reply* closes it.
+
+Every reply, meeting offer and invitation still goes through the normal approval policy. Manage rules and the knowledge base on **Profile**. Personal rules are stored separately from `behavior.md`, so rebuilding the learned profile never changes them.
+
+**Tools and workflows.** For each email the assistant plans which tools to run, in order. Built-in tools: reply, meeting (books a free slot and replies with the Google Meet link), record (Google Sheets or Notion, always with a link to the email), Gmail label, save attachments to Drive, calendar reminder, notify a teammate (only addresses you wrote in your rules), and ask you. Add your own on **Profile → Tools**: a **webhook** (an HTTPS endpoint the agent POSTs JSON to, e.g. Zapier, Make, n8n, Power Automate for Excel, a CRM) or an **MCP server** (every tool it lists). Describe what each tool does and when to use it; secrets are stored encrypted and never shown again. Calls run automatically. Tools with side effects are used only when a personal rule asks for them or a similar remembered workflow used them, so the agent never invents habits.
+
+**Workflow memory.** The knowledge base remembers what was *done*, not only what was said: workflows the agent carried out (for example record → CRM ticket → reply) and meetings you arranged in your sent mail (a reply containing a Meet, Zoom or Teams link). A similar email repeats the workflow.
+
+**Notion.** Set `NOTION_TOKEN` (an internal integration token) and `NOTION_DATABASE_ID` (a database shared with that integration). Fields are matched to the database's columns by name and type; anything without a column goes into the page body. Without these settings, a rule that records to Notion asks you what to do instead of writing elsewhere. The practice mailbox has a local Notion stand-in.
+
 ## What an agent can do
 
 The AI composes each agent as a program of steps from this library, and Siftvane executes every step itself:
@@ -54,7 +75,8 @@ The AI composes each agent as a program of steps from this library, and Siftvane
 | Read | `mail.search` (emails and their PDF or text attachments, by keywords or by meaning), `drive.find` + `drive.read` (your Drive files, Docs, PDFs), `sheets.read`, `photos.extract` (each photo's text, by OCR, for the AI to read) |
 | Understand (AI) | `extract` (any named fields, no fixed schema), `classify` (keep items matching a plain-language condition), `summarize`, `filter` |
 | Write | `drive.folder`, `drive.save_attachments`, `drive.save_text`, `sheets.append`, `sheets.upsert`, `docs.write`, `calendar.reminders`, `calendar.schedule_meetings`, `mail.label` |
-| Outbound | `mail.draft_replies` (each reply written for its email, in your style, from your business facts; always waits for approval), `mail.send` |
+| Outbound | `mail.draft_replies` (each reply written for its email, in your style, from your business facts and similar past answers; asks you when it cannot answer; always waits for approval), `mail.send` |
+| Assistant | `inbox.assist` (triage, knowledge base, personal rules, Notion or Sheets records, meetings, owner questions) |
 
 Plans submitted by an MCP client run once, continuously, daily or weekly. Steps that need fresh reasoning on each turn can be driven with direct MCP tool calls by the connected client. A separate optional server-side model supports model-driven background steps for existing installations.
 
@@ -140,7 +162,9 @@ Runs are written to `traces/` (ignored by git). The database lives in `data/sift
 
 ## Known limits
 
+- **Amazon Bedrock:** set `SIFTVANE_LLM_PROVIDER=bedrock`, `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) and `AWS_REGION`. Use a model your account has enabled, for example `openai.gpt-oss-120b-1:0` (a reasoning model: reliable at rules, comparisons and fact checks), `deepseek.v3.2`, `us.anthropic.claude-sonnet-4-6`, or a cross-region inference profile such as `us.anthropic.claude-haiku-4-5-20251001-v1:0`. Small models (Nova Lite) misjudge rules and invent facts more often. `SIFTVANE_VERIFY_MODEL` can point the reply fact check at a separate reasoning model of the same provider.
 - Small local models (7B) sometimes misjudge which emails match a condition or return broken JSON; Siftvane retries or rejects bad plans, and every outbound action still waits for approval. A larger model plans and judges noticeably better.
+- Gmail enforces a per-user, per-minute quota on your Google Cloud project. Siftvane paces Gmail requests, and when the quota is used up it pauses all requests for that account until the window resets (runs take longer instead of failing). A run fails with `GOOGLE_RATE_LIMIT` only if the quota stays exhausted for about a minute.
 - Google refresh tokens for apps in *Testing* expire after about seven days; use **Reconnect Google** when asked.
 - Sent mail cannot be recalled by rollback.
 
