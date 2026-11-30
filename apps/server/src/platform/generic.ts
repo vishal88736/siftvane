@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { mcpScopes } from '../auth/google.js';
+import { schemaProblems, type CatalogEntry } from './tools.js';
 
 /**
  * General-purpose workflow language. Any request is compiled into a short program of typed operations over the
@@ -65,8 +66,21 @@ export const genericStepSchema = z.discriminatedUnion('op', [
   z.object({ id, op: z.literal('mail.draft_replies'), from, subject: text(150), body: template }).strict(),
   z.object({ id, op: z.literal('mail.send'), to: z.array(z.string().email().max(254)).min(1).max(5), subject: text(150), body: template,
     from: from.optional() }).strict(),
+  // One of the owner's connected tools (an MCP app's tool or a webhook), by its catalog name; args may use {{field}} per row.
+  z.object({ id, op: z.literal('app.call'), from: from.optional(), tool: z.string().trim().min(3).max(256).regex(/^(?:mcp\.[a-z0-9_]+\.[A-Za-z0-9_.-]+|tool\.[a-z0-9_]+)$/),
+    args: z.record(z.unknown()).default({}) }).strict(),
 ]);
 export type GenericStep = z.infer<typeof genericStepSchema>;
+
+export function stepDependencies(step: GenericStep, previous: readonly GenericStep[]) {
+  const dependencies = new Set<string>();
+  if ('from' in step && step.from) dependencies.add(step.from);
+  if ((step.op === 'docs.write' && !step.content) || /\{\{\s*summary\s*\}\}/i.test(JSON.stringify(step))) {
+    const summary = previous.findLast((entry) => entry.op === 'summarize');
+    if (summary) dependencies.add(summary.id);
+  }
+  return [...dependencies];
+}
 /** What a step's rows come from: emails, photos, Drive files, or anything else (sheet rows, derived rows). */
 export type RowKind = 'mail' | 'photo' | 'file' | 'other';
 export const genericProgramSchema = z.array(genericStepSchema).min(1).max(15).superRefine((steps, context) => {
@@ -84,7 +98,7 @@ export const opService: Record<GenericStep['op'], 'gmail' | 'calendar' | 'drive'
   'mail.search': 'gmail', 'photos.extract': 'photos', filter: 'system', summarize: 'system', 'drive.folder': 'drive',
   'drive.save_attachments': 'drive', 'drive.save_text': 'drive', 'sheets.append': 'sheets', 'sheets.upsert': 'sheets', 'docs.write': 'docs',
   'calendar.reminders': 'calendar', 'calendar.schedule_meetings': 'calendar', 'inbox.assist': 'gmail', 'mail.label': 'gmail', 'mail.draft_replies': 'gmail', 'mail.send': 'gmail',
-  extract: 'system', classify: 'system', 'drive.find': 'drive', 'drive.read': 'drive', 'sheets.read': 'sheets',
+  extract: 'system', classify: 'system', 'drive.find': 'drive', 'drive.read': 'drive', 'sheets.read': 'sheets', 'app.call': 'system',
 };
 
 export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number][] {
@@ -106,6 +120,8 @@ export function genericStepScopes(step: GenericStep): (typeof mcpScopes)[number]
     case 'drive.find': case 'drive.read': case 'sheets.read': return ['workspace:read'];
     case 'sheets.upsert': return ['workspace:read', 'workspace:write'];
     case 'branch': case 'filter': case 'summarize': case 'extract': case 'classify': return [];
+    // The owner's connected apps act on the owner's behalf: an MCP client needs agent:manage to build an agent that calls them.
+    case 'app.call': return ['agent:manage'];
   }
 }
 
@@ -135,9 +151,10 @@ export function describeStep(step: GenericStep): string {
     case 'calendar.reminders': return `Add calendar reminders on each ${step.date_field}`;
     case 'calendar.schedule_meetings': return 'Check availability, propose free times, and queue confirmed Google Meet invitations';
     case 'inbox.assist': return 'Triage each email, apply personal rules and past answers, and ask the owner when unsure (Tier 2 approval)';
-    case 'mail.label': return `Label matching mail ${step.label}`;
+    case 'mail.label': return `Label matching mail "${step.label.replace(/^SIFTVANE_/, '').toLowerCase().replace(/_/g, ' ')}" (Siftvane writes every label as SIFTVANE_<NAME>: ${step.label})`;
     case 'mail.draft_replies': return 'Draft replies to each sender (Tier 2 approval)';
     case 'mail.send': return `Email ${step.to.join(', ')} (allowlist or Tier 2 approval)`;
+    case 'app.call': return `Call ${step.tool}${step.from ? ' for each item' : ''} (the tool's approval limit applies)`;
   }
 }
 
@@ -167,9 +184,12 @@ export const opCatalogForPrompt = [
   'calendar.reminders {from, date_field, title, time_local?} (personal reminders in the calendar’s local time; a time in the date field takes priority)',
   'calendar.schedule_meetings {from: email rows} (checks availability, drafts offers, and queues Calendar invitations with Google Meet after confirmation; returns only the non-meeting emails for later mail.draft_replies)',
   'inbox.assist {from: email rows} (the business inbox assistant: skips noise, answers like the owner did for similar emails, applies the owner\'s personal rules (verify, then record in Notion or Sheets, schedule meetings, reply), and asks the owner in the Approval Inbox when the knowledge base or the rules do not settle an email; owner answers are learned. Returns the emails it left alone)',
-  'mail.label {from, label: SIFTVANE_UPPER_SNAKE}',
-  'mail.draft_replies {from, subject, body} (drafts a reply to each row sender; in AI mode each reply is written for its email from the user\'s business profile, with body as guidance; always needs approval)',
+  'mail.label {from, label: SIFTVANE_UPPER_SNAKE} (every agent label is written SIFTVANE_<NAME>: the label "refund" is SIFTVANE_REFUND)',
+  'mail.draft_replies {from, subject, body} (THE way agents reply to senders: a reply to each row sender, sent once the owner approves it. body holds what to say, including exact words the user gave; in AI mode each reply is written for its email from that, the business profile, and what earlier app.call steps returned for it)',
   'mail.send {to[] (only addresses the user wrote), subject, body, from?} (sent once per distinct content; non-allowlisted recipients need approval)',
+  'app.call {tool, args, from?} (calls one of the owner\'s CONNECTED TOOLS, listed separately, by its exact name: once per row of "from", or once',
+  '  without it. args follow the tool input schema. Use {{field}} for a row value, or {{result.field_name}} to pass a named field from the source tool’s JSON result.',
+  '  Use {{result}} only when the next input expects the entire previous result. If it expects an ID or another scalar from a JSON object, reference that field.)',
   'Templates may use {{field}} for row fields, {{count}}, {{date}}, {{rows}} (bulleted list), {{summary}} (latest summarize step).',
 ].join('\n');
 
@@ -194,6 +214,7 @@ const allowedKeys: Record<GenericStep['op'], string[]> = {
   'docs.write': ['title', 'heading', 'content', 'from', 'folder', 'mode'], 'calendar.reminders': ['from', 'date_field', 'title', 'time_utc', 'time_local'],
   'calendar.schedule_meetings': ['from'], 'inbox.assist': ['from'],
   'mail.label': ['from', 'label'], 'mail.draft_replies': ['from', 'subject', 'body'], 'mail.send': ['to', 'subject', 'body', 'from'],
+  'app.call': ['from', 'tool', 'args'],
 };
 const clamp = (value: unknown, min: number, max: number) => {
   const number = typeof value === 'string' ? Number(value) : value;
@@ -212,7 +233,8 @@ const asFolder = (value: unknown) => {
  * - outbound recipients must be addresses the user wrote. Invalid steps are reported.
  */
 const sideEffects = new Set<GenericStep['op']>(['drive.folder', 'drive.save_attachments', 'drive.save_text',
-  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'inbox.assist', 'mail.label', 'mail.draft_replies', 'mail.send', 'calendar.create_event', 'calendar.update_event', 'calendar.delete_event']);
+  'sheets.append', 'sheets.upsert', 'docs.write', 'calendar.reminders', 'calendar.schedule_meetings', 'inbox.assist', 'mail.label', 'mail.draft_replies', 'mail.send', 'calendar.create_event', 'calendar.update_event', 'calendar.delete_event',
+  'app.call']);
 
 export function sideEffectOperation(step: unknown) {
   if (!step || typeof step !== 'object') return undefined;
@@ -221,7 +243,8 @@ export function sideEffectOperation(step: unknown) {
   return sideEffects.has(op) ? op : undefined;
 }
 
-export function repairProgram(raw: unknown[], instruction: string, knownIds: string[] = [], knownKinds: Record<string, RowKind> = {}) {
+export function repairProgram(raw: unknown[], instruction: string, knownIds: string[] = [], knownKinds: Record<string, RowKind> = {},
+  tools: CatalogEntry[] = []) {
   const text = instruction.toLowerCase();
   const typed = new Set([...instruction.matchAll(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g)].map((match) => match[0].toLowerCase()));
   const ids = new Set(knownIds);
@@ -237,6 +260,9 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
   const aiFields = new Map<string, Set<string>>();
   // Steps dropped as ungrounded; later steps reading from them read from the dropped step's input instead.
   const skipped = new Map<string, string | undefined>();
+  // Step ids are normalized (lowercase, at most 24 characters, unique); a later "from" written with the original id follows the rename.
+  const renamedIds = new Map<string, string>();
+  const normalId = (value: unknown) => String(value).toLowerCase().replace(/[^a-z0-9_]+/g, '_');
   raw.slice(0, 15).forEach((entry, index) => {
     if (!entry || typeof entry !== 'object') { issues.push(`step ${index + 1}: not an object`); return; }
     const source = entry as Record<string, unknown>;
@@ -249,7 +275,8 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     const baseId = id;
     for (let suffix = 2; ids.has(id); suffix++) id = baseId.slice(0, 20) + '_' + suffix;
     step.id = id;
-    if (typeof step.from === 'string') step.from = String(step.from).toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+    if (source.id !== undefined) renamedIds.set(normalId(source.id), id);
+    if (typeof step.from === 'string') step.from = renamedIds.get(normalId(step.from)) ?? normalId(step.from);
     if (op === 'mail.search') {
       if (typeof source.about !== 'string' || source.about.trim().length < 3) delete step.about;
       step.keywords = (Array.isArray(source.keywords) ? source.keywords : typeof source.keywords === 'string' ? [source.keywords] : [])
@@ -273,7 +300,12 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
     if (step.mode !== undefined) step.mode = modeAliases[String(step.mode).toLowerCase()] ?? 'replace_section';
     if (op === 'sheets.append' || op === 'sheets.upsert') {
       if (typeof step.tab !== 'string') delete step.tab;
-      step.columns = (Array.isArray(source.columns) ? source.columns : []).map((column) => String(column).trim().slice(0, 40)).filter(Boolean).slice(0, 12);
+      // Models sometimes write a column as {"name": "x"}: read its name; a value that is not a name is dropped, never stringified.
+      step.columns = (Array.isArray(source.columns) ? source.columns : []).map((column) => typeof column === 'string' ? column
+        : column && typeof column === 'object' ? ['name', 'field', 'column', 'header', 'title', 'key'].map((name) => (column as Record<string, unknown>)[name])
+          .find((value): value is string => typeof value === 'string') ?? '' : '')
+        .map((column) => column.trim().slice(0, 40)).filter(Boolean).slice(0, 12);
+      if (!(step.columns as string[]).length) { issues.push(`step "${id}" (${op}): columns must be a list of column names`); return; }
     }
     if (op === 'calendar.reminders') {
       if (typeof step.time_utc !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(step.time_utc)) delete step.time_utc;
@@ -373,6 +405,36 @@ export function repairProgram(raw: unknown[], instruction: string, knownIds: str
       issues.push(`step "${id}": Calendar guests must appear in the user's request`);
       return;
     }
+    if (op === 'app.call') {
+      // The tool must be one the owner connected; a short name must point to exactly one tool. Its required inputs must be given,
+      // and an address or link written into the arguments must be one the user wrote (row values arrive through {{field}}).
+      const name = String(source.tool ?? source.name ?? '').trim();
+      // Exact name, a shortened one ("create_issue", "tracker.create_issue"), or the app's own name when the app offers exactly one tool.
+      const byApp = tools.filter((tool) => tool.key.startsWith(`mcp.${name}.`) || tool.key === `tool.${name}`);
+      const matches = byApp.length === 1 ? byApp : tools.filter((tool) => tool.key === name || tool.key.endsWith('.' + name));
+      const exact = matches.find((tool) => tool.key === name);
+      if (!exact && matches.length !== 1) {
+        issues.push(`step "${id}" (app.call): ${matches.length > 1 ? `"${name}" could be ${matches.map((tool) => tool.key).join(' or ')}; use the full name`
+          : `"${name}" is not one of the owner's connected tools${tools.length ? ` (${tools.slice(0, 30).map((tool) => tool.key).join(', ')})` : ' (none are connected)'}`}`);
+        return;
+      }
+      const tool = exact ?? matches[0];
+      step.tool = tool.key;
+      step.args = source.args && typeof source.args === 'object' && !Array.isArray(source.args) ? source.args : {};
+      const upstream = steps.find((candidate) => candidate.id === step.from);
+      const sourceOutput = upstream?.op === 'app.call' ? tools.find((entry) => entry.key === upstream.tool)?.outputSchema : undefined;
+      const invalid = schemaProblems(tool.schema, step.args, 'args', 0, { sourceOutput });
+      const invented = (JSON.stringify(step.args).replace(/\{\{[^}]*\}\}/g, '').match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) ?? [])
+        .filter((value) => !typed.has(value.toLowerCase()));
+      if (invalid.length || invented.length) {
+        issues.push(`step "${id}" (app.call ${tool.key}): ${[...invalid, ...invented.map((value) => `${value} is not in the user's request`)].join('; ')}`);
+        return;
+      }
+    }
+    // The same action twice (same operation, input and settings) is one action: the copy is dropped and later steps read from the first.
+    const twin = steps.find((entry) => { const { id: _a, ...rest } = entry as Record<string, unknown>; const { id: _b, ...mine } = step;
+      return sideEffects.has(op) && JSON.stringify(rest) === JSON.stringify(mine); });
+    if (twin) { issues.push(`step "${id}" removed: it repeats step "${twin.id}"`); skipped.set(id, twin.id); return; }
     const parsed = genericStepSchema.safeParse(step);
     if (!parsed.success) {
       issues.push(`step "${id}" (${op}): ` + parsed.error.issues.map((issue) => `${issue.path.join('.') || 'value'} ${issue.message}`).join('; '));

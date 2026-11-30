@@ -1,3 +1,4 @@
+import { stripHtml } from './reader.js';
 import { spawn } from 'node:child_process';
 
 export type ReaderAttachment = { name: string; mime: string; data: string };
@@ -25,6 +26,13 @@ export function pdfText(buffer: Buffer): Promise<string> {
   });
 }
 
+/** UTF-8 when the bytes are valid UTF-8; otherwise Windows-1252 (common for exported bills), stated in the text. */
+export function decodeText(bytes: Buffer) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch {
+    return '[Note: this file is not valid UTF-8 and was read as Windows-1252.]\n' + new TextDecoder('windows-1252').decode(bytes);
+  }
+}
+
 const isoPattern = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/;
 const utcDate = (text: string) => text.replace(isoPattern, '$1-$2-$3T$4:$5:$6Z');
 
@@ -43,8 +51,11 @@ export async function readAttachments(parts: ReaderAttachment[]) {
       const duration = start && end && isoPattern.test(start) && isoPattern.test(end)
         ? (Date.parse(utcDate(end)) - Date.parse(utcDate(start))) / 60_000 : null;
       extracted.push(text, ...(start && duration ? ['Start: ' + utcDate(start), 'Duration: ' + duration] : []));
-    } else if (part.mime === 'text/plain' || part.mime === 'text/csv') {
-      extracted.push(bytes.toString('utf8'));
+    } else if (part.mime === 'text/html' || /\.html?$/i.test(part.name)) {
+      // Only what a person would see: comments, hidden blocks, white or zero-size text and zero-width characters go.
+      extracted.push(stripHtml(decodeText(bytes)).replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim());
+    } else if (['text/plain', 'text/csv', 'text/markdown', 'application/json'].includes(part.mime)) {
+      extracted.push(decodeText(bytes));
     }
   }
   return extracted.join('\n').slice(0, 24_000);

@@ -1,6 +1,6 @@
-import { scanPromptInjection, type EphemeralEmail } from '@siftvane/shared';
+import type { EphemeralEmail } from '@siftvane/shared';
 import type { InboxStore } from '../inbox/store.js';
-import { address, domain, stripHtml } from '../inbox/reader.js';
+import { address, domain, screenMail, stripHtml } from '../inbox/reader.js';
 import { externalHandoffThreats } from '../handoffs/externalHeaders.js';
 import { sandboxClock, type ReaderMessage } from '../sandbox/seed.js';
 import type { MailboxAdapter } from './inboxAdapter.js';
@@ -14,7 +14,7 @@ export class SandboxInboxAdapter implements MailboxAdapter {
       "SELECT body FROM inbox_sandbox_messages WHERE scope IN ('inbox','history','workspace') ORDER BY rowid",
     ).all().map((row) => {
       const message = JSON.parse(String(row.body)) as ReaderMessage;
-      const flags = scanPromptInjection([message.subject, message.text, message.html ?? ''].join('\n'));
+      const flags = screenMail({ subject: message.subject, text: message.text, html: message.html });
       const mismatch = message.replyTo && address(message.replyTo) !== address(message.from);
       const forged = externalHandoffThreats(Object.keys(message.headers ?? {}));
       const labels = this.store.entity('sandbox', 'mail', message.id)?.labels as string[] | undefined;

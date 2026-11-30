@@ -4,6 +4,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { auth, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { OAuthClientInformationMixed, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import type { JsonSchemaType, JsonSchemaValidator } from '@modelcontextprotocol/sdk/validation';
 import { sanitizeText } from '../workspace/sanitize.js';
 
 /**
@@ -38,21 +40,107 @@ export interface ToolInput {
   approval_mode?: ToolApproval['mode']; approval_field?: string | null; approval_limit?: number | null;
   app?: CustomTool['app'];
 }
+/** A tool's input structure as the app publishes it (JSON Schema subset: types, nested properties, items, required, enum). */
+export type ToolSchema = { type?: string | string[]; description?: string; properties?: Record<string, ToolSchema>; required?: string[]; items?: ToolSchema;
+  enum?: unknown[]; anyOf?: ToolSchema[]; oneOf?: ToolSchema[] };
 /** One callable entry the planner sees: a webhook tool, or one tool of an MCP server. */
-export interface CatalogEntry { key: string; description: string; inputs: Record<string, string>; toolId: string; mcpTool?: string; approval?: ToolApproval }
+export interface CatalogEntry { key: string; description: string; inputs: Record<string, string>; toolId: string; mcpTool?: string; approval?: ToolApproval;
+  schema?: ToolSchema; outputSchema?: ToolSchema;
+  /** The app itself marks this tool as able to change or delete data (MCP annotations: not read-only, not declared non-destructive). */
+  destructive?: boolean }
+
+/**
+ * What an MCP tool's own annotations say about its effect. Per the MCP spec a tool that is not read-only is assumed
+ * destructive unless it says otherwise. A tool without annotations says nothing, and the owner's approval rule decides.
+ */
+export function destructiveTool(annotations: { readOnlyHint?: boolean; destructiveHint?: boolean } | undefined) {
+  if (!annotations || (annotations.readOnlyHint === undefined && annotations.destructiveHint === undefined)) return false;
+  return annotations.readOnlyHint !== true && annotations.destructiveHint !== false;
+}
+
+export const toolTemplate = /\{\{\s*([a-zA-Z_][a-zA-Z0-9_ ]{0,79})((?:\.[a-zA-Z0-9_]{1,80}){0,8})\s*\}\}/g;
+
+/** A bounded, sanitized copy of a published input schema: only the structural keywords, four levels deep, descriptions shortened. */
+export function cleanSchema(value: unknown, depth = 0): ToolSchema | undefined {
+  if (!value || typeof value !== 'object' || depth > 4) return undefined;
+  const source = value as Record<string, unknown>;
+  const out: ToolSchema = {};
+  if (typeof source.type === 'string' || (Array.isArray(source.type) && source.type.every((entry) => typeof entry === 'string'))) out.type = source.type as string | string[];
+  if (typeof source.description === 'string') out.description = sanitizeText(source.description.replace(/\s+/g, ' '), 160).value;
+  if (Array.isArray(source.enum)) out.enum = source.enum.filter((entry) => ['string', 'number', 'boolean'].includes(typeof entry)).slice(0, 20);
+  if (Array.isArray(source.required)) out.required = source.required.filter((entry): entry is string => typeof entry === 'string').slice(0, 40);
+  if (source.properties && typeof source.properties === 'object') {
+    out.properties = Object.fromEntries(Object.entries(source.properties as Record<string, unknown>).slice(0, 30)
+      .flatMap(([key, entry]) => { const cleaned = cleanSchema(entry, depth + 1); return cleaned ? [[key.slice(0, 60), cleaned]] : []; }));
+  }
+  if (source.items) out.items = cleanSchema(Array.isArray(source.items) ? source.items[0] : source.items, depth + 1);
+  for (const key of ['anyOf', 'oneOf'] as const) {
+    if (Array.isArray(source[key])) out[key] = (source[key] as unknown[]).slice(0, 6).map((entry) => cleanSchema(entry, depth + 1)).filter((entry): entry is ToolSchema => Boolean(entry));
+  }
+  return out;
+}
+
+/** The schema as one compact line for the planner: {name*: type "what it is", list?: {..}[], kind?: "a"|"b"}; * marks required. */
+export function schemaSignature(schema: ToolSchema | undefined, budget = 60, depth = 0): string {
+  if (!schema) return 'value';
+  if (schema.enum?.length) return schema.enum.map((entry) => JSON.stringify(entry)).join('|');
+  const variants = schema.anyOf ?? schema.oneOf;
+  if (variants?.length && !schema.type) return variants.map((entry) => schemaSignature(entry, budget, depth + 1)).join(' or ');
+  const type = Array.isArray(schema.type) ? schema.type.filter((entry) => entry !== 'null')[0] : schema.type;
+  if ((type === 'object' || schema.properties) && schema.properties && depth < 3) {
+    const required = new Set(schema.required ?? []);
+    return '{' + Object.entries(schema.properties).map(([name, entry]) => {
+      const about = entry.description && depth < 2 ? ` "${entry.description.slice(0, budget)}"` : '';
+      return `${name}${required.has(name) ? '*' : '?'}: ${schemaSignature(entry, Math.max(20, budget / 2), depth + 1)}${about}`;
+    }).join(', ') + '}';
+  }
+  if (type === 'array' || schema.items) return schemaSignature(schema.items, budget, depth + 1) + '[]';
+  return type ?? 'value';
+}
+
+/** What is wrong with planned arguments against a tool's schema: missing required fields, wrong types, values outside an enum. */
+export function schemaProblems(schema: ToolSchema | undefined, value: unknown, path = 'args', depth = 0,
+  templates?: { sourceOutput?: ToolSchema }): string[] {
+  if (!schema || depth > 5) return [];
+  const types = (Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : []);
+  if (templates && typeof value === 'string' && value.search(toolTemplate) !== -1) {
+    if (templates.sourceOutput?.type === 'object' && /^\{\{\s*result\s*\}\}$/.test(value) && types.length && !types.includes('object')) {
+      return [`${path} expects ${types.join(' or ')}. Select the needed field with {{result.field_name}}.`];
+    }
+    return [];
+  }
+  const problems: string[] = [];
+  if (schema.enum?.length && !schema.enum.some((entry) => entry === value)) return [`${path} must be one of ${schema.enum.map((entry) => JSON.stringify(entry)).join(', ')}`];
+  const variants = schema.anyOf ?? schema.oneOf;
+  if (variants?.length && !schema.type) return variants.some((entry) => !schemaProblems(entry, value, path, depth + 1, templates).length) ? [] : [`${path} does not match any allowed form`];
+  const kind = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value === 'number' && Number.isInteger(value) ? 'integer' : typeof value;
+  if (types.length && !types.some((type) => type === kind || (type === 'number' && kind === 'integer'))) return [`${path} must be ${types.join(' or ')}, not ${kind}`];
+  if (kind === 'object' && schema.properties) {
+    const object = value as Record<string, unknown>;
+    for (const name of schema.required ?? []) if (object[name] === undefined || object[name] === '') problems.push(`${path}.${name} is required`);
+    for (const [name, entry] of Object.entries(schema.properties)) if (object[name] !== undefined) problems.push(...schemaProblems(entry, object[name], `${path}.${name}`, depth + 1, templates));
+  }
+  if (kind === 'array' && schema.items) (value as unknown[]).forEach((entry, index) => problems.push(...schemaProblems(schema.items, entry, `${path}[${index}]`, depth + 1, templates)));
+  return problems.slice(0, 8);
+}
 
 /** Why a call must wait for the owner, or null when it may run now. A limit on an unreadable number always waits. */
 export function approvalNeeded(entry: CatalogEntry, args: Record<string, unknown>): string | null {
+  // Below the owner's rule: a tool its own app marks as changing or deleting data (a repository commit, a merge, a delete)
+  // always waits, whatever the rule, because an agent may be acting on what an untrusted email asked for.
+  if (entry.destructive) return 'the app marks this tool as one that can change or delete data';
   const rule = entry.approval;
   if (!rule || rule.mode === 'never') return null;
   if (rule.mode === 'always') return 'you asked to approve every call of this tool';
+  // A limit on a field applies to the tools that have that field (an app's "amount" limit does not hold up its "save contact" tool).
+  if (rule.field && entry.schema?.properties && !(rule.field in entry.schema.properties)) return null;
   const raw = rule.field ? args[rule.field] : undefined;
   const value = typeof raw === 'number' ? raw : Number(String(raw ?? '').replace(/[^0-9.\-]/g, ''));
   if (!Number.isFinite(value) || String(raw ?? '').trim() === '') return `the ${rule.field} could not be read, and calls above ${rule.limit} need your approval`;
   return value > (rule.limit ?? 0) ? `${rule.field} ${value} is above your limit of ${rule.limit}` : null;
 }
 export interface ToolCallContext { email: Record<string, string>; rule: string | null; signal?: AbortSignal }
-export interface ToolCallResult { ok: boolean; detail: string }
+export interface ToolCallResult { ok: boolean; detail: string; output?: string }
 
 type Fetcher = (input: string | URL, init?: RequestInit) => Promise<Response>;
 type Row = { id: string; inbox_id: string; kind: ToolKind; name: string; description: string; url: string; fields_json: string;
@@ -88,8 +176,20 @@ function cleanArgs(value: unknown, depth = 0): unknown {
   return undefined;
 }
 
+/** Keep callable JSON separate from human-readable protocol details and sanitize its values before reuse. */
+function toolOutput(text: string, structured?: unknown) {
+  let output = structured;
+  if (output === undefined) {
+    try { output = JSON.parse(text); } catch { return sanitizeText(text, 2000).value || undefined; }
+  }
+  const serialized = JSON.stringify(cleanArgs(output));
+  return serialized && serialized.length <= 16_000 ? serialized : undefined;
+}
+
 export class ToolRegistry {
-  private readonly mcpCache = new Map<string, { at: number; tools: Array<{ name: string; title: string; description: string; inputs: Record<string, string> }> }>();
+  private readonly mcpCache = new Map<string, { at: number; tools: Array<{ name: string; title: string; description: string; inputs: Record<string, string>; schema?: ToolSchema; outputSchema?: ToolSchema; destructive?: boolean }> }>();
+  private readonly mcpValidators = new WeakMap<ToolSchema, JsonSchemaValidator<unknown>>();
+  private readonly validator = new AjvJsonSchemaValidator();
 
   constructor(private readonly sqlite: DatabaseSync, private readonly secret: string, private readonly fetcher: Fetcher = fetch,
     /** Where an app's sign-in page sends the owner back to (the web app's /connect/callback). */
@@ -272,7 +372,7 @@ export class ToolRegistry {
     return secret ? { [row.header_name || 'Authorization']: secret } : {};
   }
 
-  private async mcp<T>(row: Row, work: (client: Client) => Promise<T>, signal?: AbortSignal) {
+  private async mcp<T>(row: Row, work: (client: Client, signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     const client = new Client({ name: 'siftvane-agent', version: '1.0.0' });
     // An app signed in with OAuth gets the SDK's provider (bearer token, refresh); a key-based one sends its header.
     const signedIn = this.oauthState(row.id);
@@ -283,10 +383,27 @@ export class ToolRegistry {
     const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
       await client.connect(transport, { signal: abort });
-      return await work(client);
+      return await work(client, abort);
     } finally {
       await client.close().catch(() => undefined);
     }
+  }
+
+  private publishSchema(raw?: JsonSchemaType) {
+    const schema = cleanSchema(raw);
+    if (raw && schema) {
+      // A published ID must not reuse another provider's compiled schema.
+      const validator = typeof raw.$id === 'string' ? new AjvJsonSchemaValidator() : this.validator;
+      try { this.mcpValidators.set(schema, validator.getValidator(raw)); }
+      catch { /* Keep the bounded structural checks for schemas the SDK validator cannot compile. */ }
+    }
+    return schema;
+  }
+
+  private conforms(schema: ToolSchema | undefined, value: unknown) {
+    if (!schema) return true;
+    const validator = this.mcpValidators.get(schema);
+    return validator ? validator(value).valid : !schemaProblems(schema, value).length;
   }
 
   /** The tools an MCP server lists (cached for 10 minutes): name, description and argument descriptions. */
@@ -295,11 +412,26 @@ export class ToolRegistry {
     if (!row) throw new Error('TOOL_NOT_AVAILABLE');
     const cached = this.mcpCache.get(id);
     if (cached && Date.now() - cached.at < 600_000) return cached.tools;
-    const listed = await this.mcp(row, (client) => client.listTools(undefined, { signal }), signal);
-    const tools = listed.tools.slice(0, 100).map((tool) => {
+    const listed = await this.mcp(row, async (client, signal) => {
+      const tools = new Map<string, Awaited<ReturnType<Client['listTools']>>['tools'][number]>();
+      const visited = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const page = await client.listTools(cursor === undefined ? undefined : { cursor }, { signal });
+        for (const tool of page.tools) tools.set(tool.name, tool);
+        cursor = page.nextCursor;
+        if (cursor !== undefined) {
+          if (visited.has(cursor) || visited.size >= 100) throw new Error('TOOL_CATALOG_PAGINATION_INVALID');
+          visited.add(cursor);
+        }
+      } while (cursor !== undefined);
+      return [...tools.values()];
+    }, signal);
+    const tools = listed.map((tool) => {
       const properties = (tool.inputSchema?.properties ?? {}) as Record<string, { description?: string; type?: string }>;
-      return { name: tool.name, title: typeof tool.title === 'string' ? sanitizeText(tool.title, 80).value : '',
-        description: sanitizeText(tool.description ?? '', 400).value,
+      return { name: tool.name, title: typeof tool.title === 'string' ? sanitizeText(tool.title, 80).value : '', schema: this.publishSchema(tool.inputSchema),
+        destructive: destructiveTool(tool.annotations),
+        outputSchema: this.publishSchema(tool.outputSchema), description: sanitizeText(tool.description ?? '', 400).value,
         inputs: Object.fromEntries(Object.entries(properties).slice(0, 20).map(([key, value]) =>
           [key, sanitizeText(`${value.type ?? 'value'}${value.description ? ': ' + value.description : ''}`, 160).value])) };
     });
@@ -315,19 +447,22 @@ export class ToolRegistry {
       if (row.kind === 'webhook') {
         const fields = JSON.parse(row.fields_json) as ToolField[];
         entries.push({ key: 'tool.' + row.name, description: row.description, toolId: row.id, approval: this.approval(row),
-          inputs: Object.fromEntries(fields.map((field) => [field.name, field.description || 'value'])) });
+          inputs: Object.fromEntries(fields.map((field) => [field.name, field.description || 'value'])),
+          schema: { type: 'object', properties: Object.fromEntries(fields.map((field) => [field.name, { description: field.description || undefined }])) } });
         continue;
       }
       try {
         for (const tool of await this.mcpTools(inboxId, row.id, signal)) {
-          entries.push({ key: `mcp.${row.name}.${tool.name}`.slice(0, 120), toolId: row.id, mcpTool: tool.name, inputs: tool.inputs, approval: this.approval(row),
+          entries.push({ key: `mcp.${row.name}.${tool.name}`, toolId: row.id, mcpTool: tool.name, inputs: tool.inputs, approval: this.approval(row), schema: tool.schema,
+            destructive: tool.destructive,
+            outputSchema: tool.outputSchema,
             description: `${tool.description}${row.description ? ` (server "${row.name}": ${row.description})` : ''}`.slice(0, 600) });
         }
       } catch {
         unavailable.push(row.name);
       }
     }
-    return { entries: entries.slice(0, 300), unavailable };
+    return { entries, unavailable };
   }
 
   /** Calls one catalog entry. Success means a 2xx webhook response, or an MCP result that is not an error. */
@@ -335,6 +470,7 @@ export class ToolRegistry {
     const row = this.rows(inboxId).find((item) => item.id === entry.toolId && item.enabled);
     if (!row) return { ok: false, detail: 'TOOL_NOT_AVAILABLE' };
     const cleaned = (cleanArgs(args) ?? {}) as Record<string, unknown>;
+    if (!this.conforms(entry.schema, cleaned)) return { ok: false, detail: 'INVALID_TOOL_ARGUMENTS' };
     if (row.kind === 'webhook') {
       const body = JSON.stringify({ tool: row.name, arguments: cleaned, email: context.email, rule: context.rule, sent_by: 'Siftvane' });
       if (body.length > 16_000) return { ok: false, detail: 'TOOL_PAYLOAD_TOO_LARGE' };
@@ -343,16 +479,48 @@ export class ToolRegistry {
         headers: { 'Content-Type': 'application/json', ...this.headers(row) },
         signal: context.signal ? AbortSignal.any([context.signal, timeout]) : timeout }).catch(() => null);
       if (!response) return { ok: false, detail: 'TOOL_UNREACHABLE' };
-      const text = sanitizeText((await response.text().catch(() => '')).replace(/\s+/g, ' '), 300).value;
-      return { ok: response.ok, detail: `HTTP ${response.status}${text ? ': ' + text : ''}` };
+      const bodyText = await response.text().catch(() => '');
+      const text = sanitizeText(bodyText.replace(/\s+/g, ' '), 2000).value;
+      return { ok: response.ok, detail: `HTTP ${response.status}${text ? ': ' + text : ''}`, output: response.ok ? toolOutput(bodyText) : undefined };
     }
     try {
-      const result = await this.mcp(row, (client) => client.callTool({ name: entry.mcpTool!, arguments: cleaned }, undefined, { signal: context.signal }), context.signal);
+      const result = await this.mcp(row, (client, signal) => client.callTool({ name: entry.mcpTool!, arguments: cleaned }, undefined, { signal }), context.signal);
+      // What the app answered (text parts, or its structured result), long enough for a lookup to inform the reply.
       const content = Array.isArray(result.content) ? result.content as Array<{ type?: string; text?: string }> : [];
-      const text = sanitizeText(content.filter((part) => part.type === 'text').map((part) => part.text ?? '').join(' ').replace(/\s+/g, ' '), 300).value;
-      return { ok: result.isError !== true, detail: text || (result.isError ? 'MCP tool reported an error' : 'done') };
+      const parts = content.filter((part) => part.type === 'text').map((part) => part.text ?? '').join(' ');
+      if (!result.isError && entry.outputSchema && !this.conforms(entry.outputSchema, result.structuredContent)) {
+        return { ok: false, detail: 'INVALID_TOOL_OUTPUT' };
+      }
+      const structured = result.structuredContent ? JSON.stringify(result.structuredContent) : '';
+      const text = sanitizeText((parts || structured).replace(/\s+/g, ' '), 2000).value;
+      return { ok: result.isError !== true, detail: text || (result.isError ? 'MCP tool reported an error' : 'done'),
+        output: result.isError ? undefined : toolOutput(parts, result.structuredContent) };
     } catch (error) {
       return { ok: false, detail: error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'MCP_CALL_FAILED' };
     }
   }
+}
+
+/**
+ * Every owner-connected tool as prompt lines, grouped under its app, so the planner knows all of them. Descriptions shrink with the
+ * number of tools (about 24,000 characters in all) instead of tools being dropped.
+ */
+export function catalogLines(tools: CatalogEntry[]) {
+  if (!tools.length) return [];
+  const budget = Math.max(90, Math.min(400, Math.floor(24_000 / tools.length) - 40));
+  const groups = new Map<string, CatalogEntry[]>();
+  for (const tool of tools) groups.set(tool.toolId, [...groups.get(tool.toolId) ?? [], tool]);
+  return [...groups.values()].flatMap((group) => {
+    const app = group[0].mcpTool ? group[0].key.split('.')[1] : null;
+    const server = app ? /\(server "[^"]+": (.*)\)$/.exec(group[0].description)?.[1] : null;
+    return [...(app ? [`App "${app}"${server ? ` (${server.slice(0, 200)})` : ''}:`] : []),
+      ...group.map((tool) => {
+        const purpose = tool.description.replace(/ \(server "[^"]+": .*\)$/, '');
+        // The app's own input structure (nested fields, lists, allowed values, * = required), so the planner can fill real tools correctly.
+        const args = tool.schema ? schemaSignature(tool.schema, Math.max(20, Math.floor(budget / 4)))
+          : JSON.stringify(Object.fromEntries(Object.entries(tool.inputs).map(([name, about]) => [name, about.slice(0, Math.max(20, budget / 6))])));
+        const output = tool.outputSchema ? ` → ${schemaSignature(tool.outputSchema, 20)}` : '';
+        return `- ${tool.key} ${args}${output}${tool.destructive ? ' [changes data: each call waits for the owner\'s approval]' : ''}: ${purpose.slice(0, budget)}`;
+      })];
+  });
 }

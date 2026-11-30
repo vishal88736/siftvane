@@ -302,7 +302,8 @@ export class LiveGoogleWorkspaceAdapter implements WorkspaceAdapter {
     this.guard();
     const current = await this.read(key);
     if (canonicalJson(current) !== canonicalJson(before)) throw new Error('TARGET_VERSION_CHANGED');
-    let id = this.external(key);
+    // A file the owner trashed or deleted reads as missing; its old id is not reused, so the write creates a new one.
+    let id = current ? this.external(key) : null;
     if (after.type === 'drive_folder') {
       if (!id) id = await this.findFolder(key);
       if (!id) {

@@ -759,6 +759,7 @@ export class RecipeService {
       const ops = new WorkspaceOps(tracked, this.engine.workspace(mode), this.platform,
         { userId: recipe.user_id, agentId: source.id, inboxId: recipe.inbox_id }, this.engine.stagingRoot());
       const result = await new ProgramExecutor(this.engine, this.platform, runner, tracked, ops, { review: false, triggerId: recipe.spec.trigger, gate }).run();
+      for (const failure of result.failures) failures.add(failure);
       if (failures.size) {
         context.record('CHECK', { outcome: 'REQUESTED_ACTION_UNVERIFIED', errors: [...failures] });
         throw new Error(failures.values().next().value);

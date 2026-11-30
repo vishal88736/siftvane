@@ -3,7 +3,7 @@ import { autonomyModes } from '@siftvane/shared';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
-import { sandboxMcpOwner, type GoogleAccounts } from '../auth/google.js';
+import { mcpScopeInfo, mcpScopes, sandboxMcpOwner, type GoogleAccounts } from '../auth/google.js';
 import { workspaceRoot, type SiftvaneConfig } from '../config.js';
 import path from 'node:path';
 import type { InboxEngine } from '../inbox/engine.js';
@@ -11,7 +11,7 @@ import type { SandboxWorkspaceAdapter } from '../workspace/adapters.js';
 import { sandboxClock } from '../sandbox/seed.js';
 import { recipeComputedSchema, recipeRuleSchema } from './recipes.js';
 import type { MissionRunner } from './runner.js';
-import { services, type PlatformService } from './service.js';
+import { serviceLabels, services, type PlatformService } from './service.js';
 import type { AiSettings } from './aiSettings.js';
 import type { BehaviorLearner } from './behavior.js';
 import { agentProviders } from '../inbox/agentConfig.js';
@@ -50,7 +50,7 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
     });
     router.setErrorHandler((error, _request, reply) => {
       const message = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'PLATFORM_OPERATION_FAILED';
-      const code = message === 'PLANNER_ACTION_DROPPED' ? 422 : error instanceof ZodError ? 400 : message === 'INBOX_HALTED' ? 423 : /^AI_(?:MODEL_UNAVAILABLE|PLAN_UNUSABLE|PROVIDER_REQUIRED)$/.test(message) ? 503 :
+      const code = /^PLANNER_ACTION_(?:DROPPED|UNSUPPORTED)$/.test(message) ? 422 : error instanceof ZodError ? 400 : message === 'INBOX_HALTED' ? 423 : /^AI_(?:MODEL_UNAVAILABLE|PLAN_UNUSABLE|PLAN_CHECK_UNAVAILABLE|PROVIDER_REQUIRED)$/.test(message) ? 503 :
         /NOT_AVAILABLE|NOT_IN_DIRECTORY/.test(message) ? 404 : message === 'OWNER_EMAIL_UNAVAILABLE' ? 409 : /^TOOL_SIGN_IN_(?:EXPIRED|FAILED|URL_INVALID)$/.test(message) ? 400 :
         message === 'DIRECTORY_UNAVAILABLE' ? 502 :
         /AI_KEY_REQUIRED|AI_KEY_STORAGE_UNAVAILABLE|SIGN_IN_REQUIRED|NO_WORKFLOWS_TO_EXPORT|ALREADY|INVALID|NOT_ALLOWED|NOT_READY|NOT_WAITING|NOT_PENDING|NOT_ESCALATED|DUPLICATE|UNKNOWN_FIELD|SANDBOX_ONLY|AGENT_(?:RUN_STOPPING|STATUS_CHANGED)/.test(message) ? 409 : 500;
@@ -356,12 +356,28 @@ export function registerPlatformRoutes(app: FastifyInstance, deps: {
     router.get('/api/inbox/platform/switches', async (request) => ({ switches: platform.switches(viewer(request, accounts, config).userId) }));
     router.get('/api/inbox/platform/logs', async (request) => {
       const query = z.object({ agent_id: z.string().uuid().optional(), service: z.enum([...services, 'policy', 'system']).optional(),
+        app: z.string().regex(/^[a-z0-9_]{1,40}$/).optional(),
         before_id: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(500).default(100) }).strict().parse(request.query);
       const who = viewer(request, accounts, config);
-      const entries = platform.logs(who.userId, { agentId: query.agent_id, service: query.service, inboxId: who.inboxId,
+      const entries = platform.logs(who.userId, { agentId: query.agent_id, service: query.service, app: query.app, inboxId: who.inboxId,
         limit: query.limit + 1, beforeId: query.before_id });
       const logs = entries.slice(0, query.limit);
       return { logs, next_before_id: entries.length > query.limit ? logs.at(-1)!.id : null };
+    });
+    /**
+     * Everything this mailbox is connected to, from the server's own definitions: the Google services, the apps and tools the owner
+     * connected (with their icons), Notion, and the scopes an MCP token can carry. The website renders these lists instead of keeping copies.
+     */
+    router.get('/api/inbox/platform/connections', async (request) => {
+      const { inboxId } = viewer(request, accounts, config);
+      return {
+        google: services.map((id) => ({ id, label: serviceLabels[id] })),
+        log_services: [...services, 'policy', 'system'].map((id) => ({ id, label: serviceLabels[id as keyof typeof serviceLabels] })),
+        apps: (platform.tools?.list(inboxId) ?? []).map((tool) => ({ name: tool.name, kind: tool.kind, title: tool.app?.title ?? tool.name, icon: tool.app?.icon ?? null,
+          enabled: tool.enabled, signed_in: tool.auth !== 'oauth_pending' })),
+        notion: platform.notionFor(inboxId)?.kind ?? null,
+        mcp_scopes: mcpScopes.map((scope) => ({ scope, ...mcpScopeInfo[scope] })),
+      };
     });
     router.get('/api/inbox/platform/artifacts', async (request) => {
       const { agent_id } = z.object({ agent_id: z.string().uuid().optional() }).strict().parse(request.query);
@@ -442,7 +458,9 @@ async function connectionCheck(tools: ToolRegistry, inboxId: string, id: string)
   if (tool.kind !== 'mcp') return { connected: true, abilities: [{ name: 'tool.' + tool.name, title: tool.name, description: tool.description }] };
   try {
     const listed = await tools.mcpTools(inboxId, id);
-    return { connected: true, abilities: listed.map((entry) => ({ name: `mcp.${tool.name}.${entry.name}`, title: entry.title, description: entry.description.slice(0, 200) })) };
+    // Tools the app marks as changing data always wait for the owner (approvalNeeded), whatever the tool's rule says.
+    return { connected: true, abilities: listed.map((entry) => ({ name: `mcp.${tool.name}.${entry.name}`, title: entry.title, description: entry.description.slice(0, 200),
+      ...(entry.destructive ? { needs_approval: true } : {}) })) };
   } catch (error) {
     return { connected: false, abilities: [], detail: error instanceof Error && /^[A-Z_]+$/.test(error.message) ? error.message : 'TOOL_UNREACHABLE' };
   }

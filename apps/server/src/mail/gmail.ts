@@ -1,7 +1,7 @@
 import type { EphemeralEmail } from '@siftvane/shared';
 import { scanOutboundSecrets, scanPromptInjection, verificationNotice } from '@siftvane/shared';
 import type { MailSearch } from '../inbox/contracts.js';
-import { address, stripHtml } from '../inbox/reader.js';
+import { address, screenMail, stripHtml } from '../inbox/reader.js';
 import { externalHandoffThreats } from '../handoffs/externalHeaders.js';
 import type { GoogleAccounts } from '../auth/google.js';
 import type { MailboxAdapter } from './inboxAdapter.js';
@@ -34,7 +34,7 @@ function searchTerm(value: string) {
 }
 
 const attachmentLimit = 750_000;
-const attachmentMimes = new Set(['application/pdf', 'text/plain', 'text/calendar', 'text/csv']);
+const attachmentMimes = new Set(['application/pdf', 'text/plain', 'text/calendar', 'text/csv', 'text/html', 'text/markdown', 'application/json']);
 const attachmentParts = (part?: GmailMessagePart): GmailMessagePart[] => part
   ? [...(part.filename && part.mimeType && attachmentMimes.has(part.mimeType) ? [part] : []), ...(part.parts ?? []).flatMap(attachmentParts)]
   : [];
@@ -136,7 +136,7 @@ export class GmailLiveAdapter implements MailboxAdapter {
   private normalize(raw: GmailRawMessage) {
     const message = parseGmailMessage(raw);
     const redact = (value: string) => this.accounts.redact(this.inboxId, value);
-    const rule = scanPromptInjection([message.subject, message.body, message.html ?? '', ...(message.attachmentNames ?? [])].join('\n'));
+    const rule = screenMail({ subject: message.subject, text: message.body, html: message.html, extra: message.attachmentNames });
     const mismatch = message.replyTo && address(message.replyTo) !== address(message.from);
     const forged = externalHandoffThreats((raw.payload?.headers ?? []).map((header) => header.name));
     const signals = [...forged, ...rule.signals, ...(mismatch ? ['SENDER_REPLY_TO_MISMATCH'] : [])];

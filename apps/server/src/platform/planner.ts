@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { mcpScopes } from '../auth/google.js';
-import { describeStep, genericProgramSchema, opService, type GenericStep } from './generic.js';
+import { describeStep, genericProgramSchema, opService, stepDependencies, type GenericStep } from './generic.js';
 
 const serviceEnum = z.enum(['gmail', 'calendar', 'drive', 'docs', 'sheets', 'photos', 'policy', 'system']);
 /** Every agent is an AI-composed program ('generic'); 'interactive' records direct tool calls from a connected AI tool. */
@@ -25,6 +25,8 @@ export const workflowPlanSchema = z.object({
     program: genericProgramSchema.optional(),
     mcp_scopes: z.array(z.enum(mcpScopes)).max(mcpScopes.length).optional(),
     reasoning: z.string().max(1200).optional(),
+    // A client-sent program whose AI steps (extract, classify, ...) run on the server's configured model.
+    server_model: z.boolean().optional(),
   }).strict(),
   steps: z.array(stepSchema).min(1).max(20),
 }).strict().superRefine((plan, context) => {
@@ -42,6 +44,14 @@ type Step = WorkflowPlan['steps'][number];
 
 const step = (id: string, service: Step['service'], action: string, label: string, depends: string[] = [], tier: 0 | 1 | 2 = 0): Step =>
   ({ id, service, action, label, depends_on: depends, tier_hint: tier });
+
+const approvalOperations = new Set<GenericStep['op']>(['mail.draft_replies', 'mail.send', 'inbox.assist',
+  'calendar.create_event', 'calendar.update_event', 'calendar.delete_event', 'calendar.schedule_meetings']);
+
+export function describeWorkflowStep(entry: GenericStep, previous: readonly GenericStep[]) {
+  return step(entry.id, opService[entry.op], entry.op.replace('.', '_'), describeStep(entry).slice(0, 160),
+    stepDependencies(entry, previous), approvalOperations.has(entry.op) ? 2 : 0);
+}
 
 export interface CompiledIntent {
   name: string;
@@ -71,7 +81,7 @@ export function statedSchedule(instruction: string): CompiledIntent['scheduleMod
  * Builds a plan from the AI-composed program. Recipient guard: `mail.send` may only
  * target addresses the user typed; anything else is removed before the plan is stored.
  */
-export function planFromProgram(input: { program: GenericStep[]; name: string; scheduleMode: CompiledIntent['scheduleMode']; reasoning?: string },
+export function planFromProgram(input: { program: GenericStep[]; name: string; scheduleMode: CompiledIntent['scheduleMode']; reasoning?: string; serverModel?: boolean },
   instruction: string, planner: WorkflowPlan['planner']): CompiledIntent {
   const typed = new Set(emailsIn(instruction));
   const program = input.program.flatMap((entry): GenericStep[] => {
@@ -83,10 +93,8 @@ export function planFromProgram(input: { program: GenericStep[]; name: string; s
   const services = [...new Set(valid.map((entry) => opService[entry.op]).filter((service) => service !== 'system'))] as WorkflowPlan['services'];
   const plan: WorkflowPlan = {
     version: 1, planner, template: 'generic', matched_playbooks: ['generic_program'], services,
-    params: { program: valid, reasoning: input.reasoning?.slice(0, 1200) },
-    steps: valid.map((entry) => step(entry.id, opService[entry.op], entry.op.replace('.', '_'), describeStep(entry).slice(0, 160),
-      'from' in entry && entry.from ? [entry.from] : [],
-      entry.op === 'mail.draft_replies' || entry.op === 'mail.send' || entry.op === 'calendar.schedule_meetings' || entry.op === 'inbox.assist' ? 2 : 0)),
+    params: { program: valid, reasoning: input.reasoning?.slice(0, 1200), ...(input.serverModel ? { server_model: true } : {}) },
+    steps: valid.map((entry, index) => describeWorkflowStep(entry, valid.slice(0, index))),
   };
   return { name: input.name.slice(0, 80), plan: workflowPlanSchema.parse(plan), services, scheduleMode: input.scheduleMode };
 }

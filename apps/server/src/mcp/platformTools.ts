@@ -1,10 +1,10 @@
-import { autonomyModes, type AutonomyMode } from '@siftvane/shared';
+import { agentErrorMessage, autonomyModes, type AutonomyMode } from '@siftvane/shared';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { mcpScopes, type GoogleAccounts, type GoogleCapability, type McpGrant } from '../auth/google.js';
 import type { McpCaller, Mode } from '../inbox/contracts.js';
 import type { InboxEngine } from '../inbox/engine.js';
-import { genericProgramSchema, genericStepScopes, type GenericStep } from '../platform/generic.js';
+import { genericProgramSchema, genericStepScopes, opCatalogForPrompt, type GenericStep } from '../platform/generic.js';
 import { recipeComputedSchema, recipeRuleSchema } from '../platform/recipes.js';
 import { detectSourceCli, type MissionRunner } from '../platform/runner.js';
 import { services, type PlatformService, type Service } from '../platform/service.js';
@@ -68,10 +68,24 @@ export function registerPlatformTools(server: McpServer, args: {
     return row.logical_key.split('/folder:')[1].split('/');
   };
 
+  server.tool('list_connected_tools',
+    'List built-in workflow operations and enabled tools from the apps connected to this inbox. Use exact app tool names and their schemas in app.call steps.', {},
+    () => workflow('list_connected_tools', 'agent:manage', async () => {
+      const catalog = await platform.tools?.catalog(grant.inboxId);
+      return {
+        built_in_operations: opCatalogForPrompt,
+        tools: (catalog?.entries ?? []).map(({ key, description, schema, outputSchema, destructive }) => ({ name: key, description, input_schema: schema, output_schema: outputSchema,
+          ...(destructive ? { needs_approval: 'The app marks this tool as changing data: each call waits for the owner\'s approval.' } : {}) })),
+        unavailable_apps: catalog?.unavailable ?? [],
+      };
+    }, {}));
+
   server.tool('provision_and_run_agent',
     'Create a persistent Siftvane agent. Use your model to turn the user instruction into a program of registered operations and supply it. ' +
     'The validated program can run on a schedule without a model on the server. For a decision that needs reasoning on each turn, call the individual MCP tools directly. ' +
-    'Submitting only a user instruction uses the optional server-side planner. All execution remains subject to scopes, approvals, and the kill switch.', {
+    'Use list_connected_tools to discover tools for app.call steps. Submitting only a user instruction uses the optional server-side planner. ' +
+    'AI steps in a program (extract, classify, branch, mail.search about, mail.draft_replies, calendar.schedule_meetings, inbox.assist) run on the server\'s configured AI model. ' +
+    'All execution remains subject to scopes, approvals, and the kill switch.', {
       user_instruction: z.string().trim().min(4).max(4000),
       program: genericProgramSchema.optional().describe('Steps composed by the connected AI client. Each from refers to an earlier step id. Supply only the requested operations.'),
       agent_name: z.string().trim().max(80).optional(),
@@ -90,12 +104,12 @@ export function registerPlatformTools(server: McpServer, args: {
         sourceCli: detectSourceCli(client(), input.source_cli), switchedBy: 'cli_auto',
         authorize: (compiled, needed) => {
           // The backend agent can never exceed what this token itself may do.
-          if (!input.program) requireToken([
+          const program = compiled.plan.params.program;
+          if (!program) requireToken([
             ...(needed.some((service) => ['drive', 'docs', 'sheets'].includes(service)) ? ['workspace:write'] : []),
             ...(needed.includes('photos') ? ['photos:read'] : []), ...(needed.includes('gmail') ? ['mail:read'] : []),
             ...(needed.includes('calendar') ? ['calendar:propose'] : []),
           ]);
-          const program = compiled.plan.params.program;
           if (program) {
             requireToken(program.flatMap(genericStepScopes));
             if (input.autonomy_mode && input.autonomy_mode !== 'approval' && program.some((step) => step.op === 'mail.draft_replies')) {
@@ -103,9 +117,11 @@ export function registerPlatformTools(server: McpServer, args: {
             }
             compiled.plan.params.mcp_scopes = mcpScopes.filter((scope) => grant.scopes.includes(scope));
           }
-          if (input.program && program) {
+          if (program) {
             if (mode !== 'sandbox') for (const step of program) {
-              const required = stepCapability[step.op];
+              const service = step.op === 'mail.draft_replies' || step.op === 'inbox.assist' ? 'mail:read' :
+                step.op === 'calendar.schedule_meetings' ? 'calendar:write' : undefined;
+              const required = stepCapability[step.op] ?? service;
               if (required) accounts.requireScope(grant.inboxId, required);
             }
           } else requireLive(needed);
@@ -113,7 +129,9 @@ export function registerPlatformTools(server: McpServer, args: {
       });
       if (!input.wait_seconds) return result;
       const agent = await waitFor(result.agent_id, input.wait_seconds);
-      return { ...result, status: agent.status, phase: agent.state.phase, pending_approvals: agent.state.pending_approvals, last_error: agent.state.last_error ?? null,
+      const lastError = agent.state.last_error ?? null;
+      return { ...result, status: agent.status, phase: agent.state.phase, pending_approvals: agent.state.pending_approvals, last_error: lastError,
+        ...(lastError ? { error_message: agentErrorMessage(lastError), notes: agent.state.notes ?? [] } : {}),
         artifacts: platform.artifacts(grant.userId, agent.id).map((row) => artifactView(row.id)) };
     }));
 

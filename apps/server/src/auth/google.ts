@@ -60,6 +60,20 @@ export const legacySessionCookie = 'clam_session';
 export const legacyFlowCookie = 'clam_google_flow';
 export const mcpScopes = ['mail:read', 'attachment:extract', 'mail:draft', 'mail:send', 'mail:label', 'calendar:propose', 'inbox:manage',
   'agent:manage', 'workspace:read', 'workspace:write', 'photos:read'] as const;
+/** What each MCP scope lets a client do, and whether the website offers it when minting a token (inbox:manage stays with the owner). */
+export const mcpScopeInfo: Record<(typeof mcpScopes)[number], { description: string; offered: boolean }> = {
+  'mail:read': { description: 'Read mail and threads', offered: true },
+  'attachment:extract': { description: 'Extract attachment text', offered: true },
+  'mail:draft': { description: 'Request drafts', offered: true },
+  'mail:send': { description: 'Request or send policy-allowed mail', offered: true },
+  'mail:label': { description: 'Label matching mail in agent workflows', offered: true },
+  'calendar:propose': { description: 'Read or propose calendar changes', offered: true },
+  'inbox:manage': { description: 'Change the inbox policy and settings', offered: false },
+  'agent:manage': { description: 'Create, switch, and inspect persistent agents', offered: true },
+  'workspace:read': { description: 'Find and read Drive files, Docs, and Sheets (read-only)', offered: true },
+  'workspace:write': { description: 'Write Drive folders/files, Docs, and Sheets', offered: true },
+  'photos:read': { description: 'Search and extract receipt photos (read-only)', offered: true },
+};
 // This identity anchors existing agents, tokens, and artifact namespaces.
 export const sandboxMcpOwner = 'clam-local-sandbox';
 export type AuthStage = keyof typeof scopes;

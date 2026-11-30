@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS agent_execution_logs (
 CREATE INDEX IF NOT EXISTS agent_logs_user ON agent_execution_logs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS agent_logs_agent ON agent_execution_logs(agent_id, step_index);
 
+CREATE TABLE IF NOT EXISTS agent_tool_results (
+  agent_id TEXT NOT NULL REFERENCES user_agents(id) ON DELETE CASCADE,
+  call_id TEXT NOT NULL,
+  output TEXT NOT NULL,
+  PRIMARY KEY (agent_id, call_id)
+);
+
 CREATE TABLE IF NOT EXISTS workspace_artifacts (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,

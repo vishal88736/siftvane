@@ -136,11 +136,14 @@ export class MissionRunner {
       const behavior = this.platform.behaviorProfile(inboxId);
       const ownerBehavior = behavior.built_by === 'user'
         ? sanitizeText(this.engine.redact(modeFor(inboxId), behavior.markdown), 2500).value : undefined;
+      // The owner's connected tools (MCP apps, webhooks): any agent may use them through app.call.
+      const tools = (await this.platform.tools?.catalog(inboxId).catch(() => null))?.entries ?? [];
       planned = await llmPlan(this.engine.agent, instruction, inboxId === 'sandbox' ? 'sandbox' : 'live', undefined, (call) => calls.push(call),
-        ownerBehavior);
+        ownerBehavior, tools);
     } catch (error) {
-      if (error instanceof PlannerFailure && error.message === 'PLANNER_ACTION_DROPPED') throw error;
-      throw new Error(/^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
+      if (error instanceof PlannerFailure && /^PLANNER_ACTION_(?:DROPPED|UNSUPPORTED)$/.test(error.message)) throw error;
+      throw new Error(errorCode(error) === 'PLANNER_CHECK_UNAVAILABLE' ? 'AI_PLAN_CHECK_UNAVAILABLE' :
+        /^PLANNER_(?:OUTPUT|PROGRAM)_INVALID$/.test(errorCode(error)) ? 'AI_PLAN_UNUSABLE' : 'AI_MODEL_UNAVAILABLE');
     }
     const stated = statedSchedule(instruction);
     // Meeting threads and owner questions continue over later emails, so these agents keep running unless told otherwise.
@@ -161,7 +164,7 @@ export class MissionRunner {
     this.engine.guard();
     const calls: PlannerCall[] = [];
     const { compiled, fallback, repairs } = input.clientProgram
-      ? { compiled: this.compileClientProgram(input.clientProgram, input.instruction, input.agentName, input.scheduleMode), fallback: null, repairs: [] }
+      ? { compiled: await this.compileClientProgram(input.inboxId, input.clientProgram, input.instruction, input.agentName, input.scheduleMode), fallback: null, repairs: [] }
       : await this.plan(input.instruction, input.services, input.inboxId, calls);
     this.engine.guard();
     const services = [...new Set([...compiled.services, ...(input.services ?? []).filter((value): value is Service =>
@@ -193,23 +196,27 @@ export class MissionRunner {
         template: compiled.plan.template, planner: compiled.plan.planner, services, schedule_mode: scheduleMode,
         reasoning: compiled.plan.params.reasoning ?? null,
         steps: compiled.plan.steps.map((step) => `${step.service}.${step.action}${step.tier_hint === 2 ? ' [Tier 2 approval]' : ''}: ${step.label}`),
+        workflow: compiled.plan.steps,
       },
       dashboard_url: this.options.webOrigin.replace(/\/$/, '') + '/#agents',
     };
   }
 
-  private compileClientProgram(program: GenericStep[], instruction: string, name?: string, scheduleMode?: ScheduleMode) {
+  private async compileClientProgram(inboxId: string, program: GenericStep[], instruction: string, name?: string, scheduleMode?: ScheduleMode) {
     const recipients = new Set(emailsIn(instruction));
     if (program.some((step) => step.op === 'mail.send' && step.to.some((to) => !recipients.has(to.toLowerCase())))) {
       throw new PlannerFailure('PLANNER_ACTION_DROPPED', ['Include every outbound address in the user instruction.']);
     }
-    const { steps, issues } = repairProgram(program, instruction);
+    const catalog = program.some((step) => step.op === 'app.call') ? await this.platform.tools?.catalog(inboxId) : undefined;
+    const { steps, issues } = repairProgram(program, instruction, [], {}, catalog?.entries);
     if (issues.length || !steps.length) throw new PlannerFailure('PLANNER_PROGRAM_INVALID', issues);
     const modelSteps = steps.filter((step) => ['branch', 'classify', 'extract', 'mail.draft_replies', 'calendar.schedule_meetings', 'inbox.assist'].includes(step.op) ||
       (step.op === 'mail.search' && step.about) || (step.op === 'summarize' && step.instructions));
-    if (modelSteps.length) throw new PlannerFailure('MCP_MODEL_STEP_UNAVAILABLE', modelSteps.map((step) =>
-      `${step.id} (${step.op}) needs model reasoning. Use the direct MCP tools for those decisions.`));
-    return planFromProgram({ program: steps, name: name || 'MCP agent', scheduleMode: scheduleMode ?? statedSchedule(instruction) }, instruction, 'mcp-client');
+    // AI steps run on the server's own model; without one they cannot run, so the program is refused rather than degraded.
+    if (modelSteps.length && this.engine.agent.mode !== 'llm') throw new PlannerFailure('MCP_MODEL_STEP_UNAVAILABLE', modelSteps.map((step) =>
+      `${step.id} (${step.op}) needs an AI model on the Siftvane server, and none is configured. Configure one, or make those decisions with the direct MCP tools.`));
+    return planFromProgram({ program: steps, name: name || 'MCP agent', scheduleMode: scheduleMode ?? statedSchedule(instruction),
+      serverModel: modelSteps.length > 0 }, instruction, 'mcp-client');
   }
 
   interactiveAgent(userId: string, inboxId: string, sourceCli: SourceCli) {
@@ -262,6 +269,9 @@ export class MissionRunner {
     if (!['paused', 'halted', 'completed'].includes(agent.status)) throw new Error('AGENT_ALREADY_ACTIVE');
     const updated = this.platform.updateAgentIfStatus(agent.id, agent.status, (current) => {
       if (current.state.running_run_id) throw new Error('AGENT_RUN_STOPPING');
+      // A connected client's interactive session has no workflow to run: resuming it (after the kill switch) only lets the
+      // client's direct tool calls through again, exactly as it was created.
+      if (current.state.interactive) return { status: 'active', next_run_at: null, state: { ...current.state, phase: 'interactive', last_error: null } };
       const waiting = current.schedule_mode === 'one_shot' && current.state.pending_approvals.some((id) => this.engine.store.approval(id)?.status === 'PENDING');
       return { status: waiting ? 'input_required' : 'active', next_run_at: waiting ? null : new Date().toISOString(),
         state: current.status === 'completed' ? { ...current.state, phase: 'start' } : current.state };
@@ -372,6 +382,7 @@ export class MissionRunner {
       notes = result.notes;
       observed = result.observed;
       mailCursor = result.mailCursor;
+      for (const failure of result.failures) failures.add(failure);
       if (failures.size) {
         notes = [...notes, ...failures];
         context.record('CHECK', { outcome: 'REQUESTED_ACTION_UNVERIFIED', errors: [...failures] });

@@ -16,6 +16,8 @@ import { SkillBook } from './skills.js';
 export const services = ['gmail', 'calendar', 'drive', 'docs', 'sheets', 'photos'] as const;
 export type Service = (typeof services)[number];
 export type LogService = Service | 'policy' | 'system';
+export const serviceLabels: Record<LogService, string> = { gmail: 'Gmail', calendar: 'Calendar', drive: 'Drive', docs: 'Docs', sheets: 'Sheets', photos: 'Photos',
+  policy: 'Policy', system: 'System' };
 export const sourceClis = ['codex-cli', 'claude-code', 'cursor', 'cline', 'web', 'other_mcp'] as const;
 export type SourceCli = (typeof sourceClis)[number];
 export type ScheduleMode = 'one_shot' | 'continuous' | 'daily' | 'weekly';
@@ -456,13 +458,16 @@ export class PlatformService extends EventEmitter {
     return entry;
   }
 
-  logs(userId: string, filter: { agentId?: string; service?: string; inboxId?: string; limit?: number; beforeId?: string } = {}): LogEntry[] {
+  /** Log entries, newest first. `app` narrows to the calls of one connected app (its tool calls are logged as mcp.<app>.<tool> or tool.<app>). */
+  logs(userId: string, filter: { agentId?: string; service?: string; app?: string; inboxId?: string; limit?: number; beforeId?: string } = {}): LogEntry[] {
     const { agentId = null, service = null, inboxId = null, beforeId = null } = filter;
+    const app = filter.app && /^[a-z0-9_]{1,40}$/.test(filter.app) ? filter.app : null;
     return (this.store.sqlite.prepare(`SELECT l.*, a.name AS agent_name FROM agent_execution_logs l JOIN user_agents a ON a.id=l.agent_id
       WHERE l.user_id=? AND (? IS NULL OR l.agent_id=?) AND (? IS NULL OR l.service=?) AND (? IS NULL OR a.inbox_id=?)
+        AND (? IS NULL OR (l.action_name='tool_call' AND (l.input_summary LIKE 'mcp.' || ? || '.%' OR l.input_summary LIKE 'tool.' || ? || ' %')))
         AND (? IS NULL OR l.rowid < (SELECT rowid FROM agent_execution_logs WHERE id=? AND user_id=?))
       ORDER BY l.rowid DESC LIMIT ?`)
-      .all(userId, agentId, agentId, service, service, inboxId, inboxId, beforeId, beforeId, userId, Math.min(filter.limit ?? 100, 501)) as
+      .all(userId, agentId, agentId, service, service, inboxId, inboxId, app, app, app, beforeId, beforeId, userId, Math.min(filter.limit ?? 100, 501)) as
       Array<Record<string, unknown>>).map((row) => ({ ...row, verified: Boolean(row.verified) }) as unknown as LogEntry);
   }
 

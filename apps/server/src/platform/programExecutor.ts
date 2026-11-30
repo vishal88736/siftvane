@@ -9,17 +9,18 @@ import type { Attention, SafeAction } from '../inbox/contracts.js';
 import { automatedSender, evaluateSafeAction, machineSender } from '../inbox/policy.js';
 import { hasReplyContent } from '../inbox/replyContent.js';
 import type { InboxEngine, MissionContext, MissionOutcome } from '../inbox/engine.js';
-import { address, stripHtml } from '../inbox/reader.js';
+import { address, informationalSignal, screenMail, stripHtml } from '../inbox/reader.js';
 import { canonicalJson, sha256 } from '../inbox/trace.js';
 import { sandboxClock, type ReaderMessage } from '../sandbox/seed.js';
 import { extractPhotoDetails } from '../workspace/photos.js';
 import { sanitizeCell, sanitizeText } from '../workspace/sanitize.js';
-import { describeStep, genericStepSchema, genericStepScopes, opService, unsupportedMailTemplate, type GenericStep, type RowKind } from './generic.js';
+import { describeStep, genericStepSchema, genericStepScopes, opService, stepDependencies, unsupportedMailTemplate, type GenericStep, type RowKind } from './generic.js';
 import { callModel, llmReview } from './llmPlanner.js';
-import { emailsIn, workflowPlanSchema } from './planner.js';
+import { describeWorkflowStep, emailsIn, workflowPlanSchema } from './planner.js';
 import type { AgentRecord, LogService, PersonalRule, PlatformService } from './service.js';
 import type { KnowledgeHit, WorkflowStep } from './knowledge.js';
-import { approvalNeeded, type CatalogEntry } from './tools.js';
+import { approvalNeeded, catalogLines, schemaProblems, toolTemplate, type CatalogEntry, type ToolSchema } from './tools.js';
+export { catalogLines } from './tools.js';
 import { verdictLabel, type WorkspaceOps } from './workspaceOps.js';
 
 export type Value = string | number;
@@ -93,27 +94,6 @@ export const asNumber = (value: string) => {
   return /^-?\d{1,12}(?:\.\d{1,4})?$/.test(clean) ? Number(clean) : undefined;
 };
 export const money = (text: string) => /(-?[0-9]{1,9}(?:\.[0-9]{1,2})?)/.exec(text.replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1'))?.[1];
-
-/**
- * Every owner-connected tool as prompt lines, grouped under its app, so the planner knows all of them. Descriptions shrink with the
- * number of tools (about 24,000 characters in all) instead of tools being dropped.
- */
-export function catalogLines(tools: CatalogEntry[]) {
-  if (!tools.length) return [];
-  const budget = Math.max(90, Math.min(400, Math.floor(24_000 / tools.length) - 40));
-  const groups = new Map<string, CatalogEntry[]>();
-  for (const tool of tools) groups.set(tool.toolId, [...groups.get(tool.toolId) ?? [], tool]);
-  return [...groups.values()].flatMap((group) => {
-    const app = group[0].mcpTool ? group[0].key.split('.')[1] : null;
-    const server = app ? /\(server "[^"]+": (.*)\)$/.exec(group[0].description)?.[1] : null;
-    return [...(app ? [`App "${app}"${server ? ` (${server.slice(0, 200)})` : ''}:`] : []),
-      ...group.map((tool) => {
-        const purpose = tool.description.replace(/ \(server "[^"]+": .*\)$/, '');
-        const args = Object.entries(tool.inputs).map(([name, about]) => `${name}: ${about.slice(0, Math.max(20, budget / 6))}`);
-        return `- ${tool.key} ${JSON.stringify(Object.fromEntries(args.map((arg) => arg.split(/: (.*)/s))))}: ${purpose.slice(0, budget)}`;
-      })];
-  });
-}
 
 /** What a draft reply proposes, as read by the verify model; code compares these values with the real slot. */
 const draftMeeting = z.object({
@@ -199,9 +179,29 @@ const replySchema = {
  * Executes an agent's general program. Every effect is an engine action (POLICY → ACT → read-back CHECK) and every
  * step is journaled. In LLM mode the model reviews sanitized observations afterwards and may add follow-up steps.
  */
+/**
+ * Every address and link in tool arguments, read from the string values themselves (not their JSON, where an escaped
+ * newline would glue "n" to an address). Trailing prose or markdown punctuation is not part of a link: "`https://x.y/a`."
+ * yields https://x.y/a.
+ */
+export function linksIn(value: unknown): string[] {
+  const strings: string[] = [];
+  const walk = (item: unknown, depth: number) => {
+    if (depth > 12) return;
+    if (typeof item === 'string') strings.push(item);
+    else if (Array.isArray(item)) item.forEach((entry) => walk(entry, depth + 1));
+    else if (item && typeof item === 'object') Object.values(item).forEach((entry) => walk(entry, depth + 1));
+  };
+  walk(value, 0);
+  return strings.flatMap((text) => text.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?:\/\/[^\s"'<>\\`]+/gi) ?? [])
+    .map((link) => link.replace(/[.,;:!?)\]}*_'"]+$/, '')).filter(Boolean);
+}
+
 export class ProgramExecutor {
   private readonly results = new Map<string, StepResult>();
   private readonly pending: string[] = [];
+  private readonly toolFailures = new Set<string>();
+  private readonly blockedToolSteps = new Set<string>();
   private readonly branchMatches = new Map<string, Row[]>();
   private summary = '';
   private readonly mailCursor: Record<string, number> = {};
@@ -213,16 +213,19 @@ export class ProgramExecutor {
 
   /** The model is used for understanding only in AI mode, and never inside saved recipes (which must run with zero model calls). */
   private get modelEnabled() {
-    return this.hooks.review !== false && this.agent.workflow_plan.planner !== 'mcp-client' && this.engine.agent.mode === 'llm';
+    return this.hooks.review !== false && this.engine.agent.mode === 'llm' &&
+      (this.agent.workflow_plan.planner !== 'mcp-client' || this.agent.workflow_plan.params.server_model === true);
   }
 
-  /** What the AI reads for a row: redacted email (subject, sender, body, attachment text), file text, or the row's own fields. */
+  /** Include upstream fields even when the source row still carries an email or file. */
   private sourceText(row: Row, max = row.hasThreadContext ? 12000 : 1500) {
     const message = row.message;
     const body = row.text ?? (message ? stripHtml(message.text) : '');
     const head = message ? `From: ${message.from}\nSubject: ${message.subject}\n` : '';
-    const own = Object.entries(row.fields).filter(([name]) => !standardFields.has(name)).map(([name, value]) => `${name}: ${value}`).join('\n');
-    return this.engine.redact(this.context.mode, (head + (body || own)).slice(0, max));
+    const own = Object.entries(row.fields).filter(([name]) => name !== 'result' && !standardFields.has(name)).map(([name, value]) => `${name}: ${value}`).join('\n');
+    const result = row.fields.result ? `Tool result: ${String(row.fields.result).slice(0, Math.floor(max / 3))}\n` : '';
+    const fields = own && body ? `Workflow fields:\n${own.slice(0, Math.floor(max / 4))}\n\n` : own;
+    return this.engine.redact(this.context.mode, (head + result + fields + body).slice(0, max));
   }
 
   /** Drive file rows the plan never read (no drive.read step) are read before the AI looks at them. */
@@ -309,7 +312,8 @@ export class ProgramExecutor {
       ownerAnswer ? 'THE OWNER\'S ANSWER for this email (their decision; it overrides the business facts and past replies): ' + JSON.stringify(ownerAnswer.slice(0, 1500)) +
         '. Convey that decision faithfully, including their reason when they gave one, in the owner\'s own style. Do not add facts that contradict it.' : '',
       'The owner asked their agent: ' + JSON.stringify(this.agent.goal_prompt.slice(0, 400)),
-      hasReplyContent(guidance) ? 'Planned reply (optional guidance, subordinate to the behavior profile): ' + JSON.stringify(guidance.slice(0, 600)) : '',
+      hasReplyContent(guidance) ? 'Planned reply, from the owner\'s instructions for this agent: say what it says, in the owner\'s style, and add no ' +
+        'commitments beyond it: ' + JSON.stringify(guidance.slice(0, 600)) : '',
       meeting ? 'Mandatory verified meeting facts: the proposed time is ' + JSON.stringify(meeting.label) + ' and the meeting lasts ' + meeting.minutes +
         ' minutes. State both clearly, in any natural wording, and ask for confirmation. Do not offer a different time or say it is booked.' : '',
       booked ? 'Mandatory verified booking: the meeting is confirmed for ' + JSON.stringify(booked.label) + ' and the Google Meet link is ' + booked.link +
@@ -320,12 +324,13 @@ export class ProgramExecutor {
         'never present it as a concrete available slot. With verified meeting facts, set needs_calendar to false and use those facts.',
       canEscalate ? 'If neither the owner’s past answers, the personal rules, nor the business facts let you answer reliably (a new kind of request, a price, ' +
         'a commitment, or a decision only the owner can make), set needs_owner to true, leave reply empty, and write owner_question: one short question for the owner.' : '',
-      'Never invent details or promises. Do not use an email address as a name. Write the actual reply body. Omit unknown names and placeholders.',
+      'Never invent details or promises: no timelines, investigations, follow-ups or outcomes beyond what the rules, the owner\'s answers, the facts ' +
+        'and the actions already taken say. Do not use an email address as a name. Write the actual reply body. Omit unknown names and placeholders.',
       'Plain text under 1200 characters, without a subject line. Return JSON only: {"reply": "<text>", "needs_calendar": false, "needs_owner": false, "owner_question": ""}'].filter(Boolean).join('\n');
     // Up to three drafts. Each failed check is fed back into the next draft, so a fixable mistake (wrong arithmetic, a missed
     // instruction) is corrected instead of reaching the owner or the sender.
     let feedback = '';
-    let factChecked = false;
+    let factChecks = 0;
     let incomplete = 0;
     const rejected: string[] = [];
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -367,17 +372,22 @@ export class ProgramExecutor {
         const unsupported = await this.unsupportedClaims(row, clean, { business, rules, cases }, undefined, rejected);
         if (unsupported.length) {
           rejected.push(...unsupported);
-          this.log('system', 'fact_check', address(row.message.from), (factChecked ? 'Draft discarded again: ' : 'Draft sent back for a rewrite: ') +
+          // Two rewrites before the owner is asked: the actions may already be done, so a fixable reply should not become a question.
+          const rewrite = ++factChecks < 3 && attempt < 2;
+          this.log('system', 'fact_check', address(row.message.from), (rewrite ? 'Draft sent back for a rewrite: ' : 'Draft discarded again: ') +
             unsupported.join('; ').slice(0, 300), undefined, 'UNSUPPORTED_CLAIM', row.message, false);
-          if (!factChecked) {
-            factChecked = true;
+          if (rewrite) {
             feedback = '\nA fact check of your last draft found statements that the sources do not support, or that contradict them: ' +
               JSON.stringify(unsupported) + '. Rewrite the reply so every statement follows the sources exactly; re-read the business facts and check any ' +
               'comparison or arithmetic. If the sources do not answer the question, set needs_owner to true instead.';
             continue;
           }
-          throw new ReplyNeedsOwner(`Your rules, workflows and knowledge base do not say how to handle this. What steps should I take? (A reply would have ` +
-            `had to claim: ${unsupported.slice(0, 2).join('; ').slice(0, 200)})`);
+          const done = this.actionsTaken.get(row.message.id) ?? [];
+          throw new ReplyNeedsOwner(done.length
+            ? `I already did this: ${done.join('; ').replace(/\s+/g, ' ').slice(0, 300)}. I could not write a reply your sources support (it would have ` +
+              `claimed: ${unsupported.slice(0, 2).join('; ').slice(0, 160)}). What should the reply say?`
+            : `Your rules, workflows and knowledge base do not say how to handle this. What steps should I take? (A reply would have ` +
+              `had to claim: ${unsupported.slice(0, 2).join('; ').slice(0, 200)})`);
         }
       }
       if (ownerAnswer) {
@@ -653,8 +663,10 @@ export class ProgramExecutor {
       'SOURCES the reply may rely on (plus the email itself):',
       'OWNER FACTS: ' + JSON.stringify(sources.business.slice(0, 3000) || 'none'),
       'OWNER RULES: ' + JSON.stringify(sources.rules.slice(0, 2000) || 'none'),
-      'OWNER INSTRUCTIONS (answers the owner gave directly: their current policy for that kind of request, overriding the owner facts): ' +
-        JSON.stringify([ownerAnswer ?? '', ...sources.cases.filter((entry) => entry.source === 'owner').map((entry) => entry.reply.slice(0, 600))]
+      'OWNER INSTRUCTIONS (the owner\'s own words: answers they gave directly, and what they told this agent to do and say; their current policy ' +
+        'for that kind of request, overriding the owner facts): ' +
+        JSON.stringify([ownerAnswer ?? '', `The owner's instruction to this agent: ${this.agent.goal_prompt.slice(0, 800)}`,
+          ...sources.cases.filter((entry) => entry.source === 'owner').map((entry) => entry.reply.slice(0, 600))]
           .filter(Boolean).join('\n---\n') || 'none'),
       'OWNER PAST REPLIES: ' + JSON.stringify(sources.cases.filter((entry) => entry.source !== 'owner').map((entry) => entry.reply.slice(0, 600)).join('\n---\n') || 'none'),
       'ACTIONS ALREADY COMPLETED FOR THIS EMAIL: ' + JSON.stringify(done.join('; ') || 'none'),
@@ -664,6 +676,7 @@ export class ProgramExecutor {
       'kind: "courtesy" for greetings, thanks, apologies, good wishes, sign-offs and restating what the sender said; "action" for statements that',
       'something has been done; "fact" for statements about the owner or what they offer (availability, prices, policies, dates, links); "commitment" for',
       'promises of future action. supported: true when its meaning matches a source or a completed action, even if reworded or in another language.',
+      'A rule or owner instruction that says what to tell the sender (for example "reply that we will update them") supports those statements.',
       'An "action" statement (something has been done, sent, paid, processed or recorded) is supported only by ACTIONS ALREADY COMPLETED; rules,',
       'instructions and past answers say what should be done, never that it was done this time.',
       'Also add exactly one statement of kind "answer": what the draft tells the sender about their own specific request, applied to their case (for',
@@ -694,6 +707,9 @@ export class ProgramExecutor {
   private readonly actionsTaken = new Map<string, string[]>();
   private noteAction(message: ReaderMessage, action: string) {
     this.actionsTaken.set(message.id, [...this.actionsTaken.get(message.id) ?? [], action]);
+  }
+  private noteRows(rows: Row[], action: string) {
+    for (const row of rows) if (row.message) this.noteAction(row.message, action);
   }
   /**
    * Knowledge-base retrieval for one email: BM25 candidates from the owner's answered mail, re-ranked by the model.
@@ -941,7 +957,10 @@ export class ProgramExecutor {
       '  clearly fails. Omit it when the rule has no conditions.',
       '- actions: the tools to run, in order, each as {"tool": "<name>", "args": {...}}. Include reply whenever the owner would normally answer this',
       '  sender (someone the owner deals with, asking or requesting something): no rule is needed for a reply. meeting and ask_owner',
-      '  may also be used whenever the email needs them. Every other tool only when the matching rule asks for it or a similar past workflow used it;',
+      '  may also be used whenever the email needs them. Every other tool only when the matching rule asks for it or a similar past workflow used it:',
+      '  plan exactly the steps they ask for, each with the tool that does that step, and add no other tools. When a step needs an app or an action',
+      '  that no listed tool provides, do not substitute another tool: your only action is ask_owner, naming the step and the app it needs (the owner',
+      '  can connect apps on the Apps page) and asking what to do instead;',
       '  use no actions for noise and for notices that need no answer. Fill arguments only from the email, the rules and the sources; a',
       '  rule\'s wording decides the sheet, list, label, folder or person. Put records, labels, reminders, notifications and owner tools before reply.',
       '  Use ask_owner (and no reply or meeting) when the rule says to ask, its checks fail and it does not say what to do then, or only the owner can',
@@ -954,33 +973,99 @@ export class ProgramExecutor {
     const output = await this.askModel(prompt, [row], 'triage', 1200);
     const parsed = triageDecision.safeParse(output);
     if (!parsed.success) return null;
-    const problems = this.planProblems(parsed.data, tools);
+    // Everything an argument may copy an address or link from: the email (with its thread), the rules, the facts, the owner's words, past cases.
+    const known = [row.message?.from ?? '', row.message?.subject ?? '', this.sourceText(row, 20_000), this.rulesText(rules), business, ownerSteps ?? '',
+      owner ?? '', ...cases.flatMap((entry) => [entry.asked, entry.reply])].join('\n').toLowerCase();
+    // A matched rule handed to the owner as "no tool does this", while apps are connected: one second look at the tool list before asking.
+    const onlyAsks = (parsed.data.actions ?? []).length > 0 && (parsed.data.actions ?? []).every((action) => action.tool === 'ask_owner');
+    if (onlyAsks && (parsed.data.rule ?? 0) > 0 && parsed.data.checks_passed !== false && tools.length && !ownerSteps) {
+      const second = triageDecision.safeParse(await this.askModel([prompt,
+        'Your plan was only ask_owner for a matched rule: ' + JSON.stringify(parsed.data.actions) + '. Read the TOOLS list again: the owner\'s connected ' +
+        'apps are listed under their app name with every tool they offer. If listed tools do the rule\'s steps, return the corrected plan with those ' +
+        'tools; if a step really needs an app that is not listed, return the same plan. Return the whole JSON.'].join('\n'), [row], 'triage', 1200));
+      if (second.success && !this.planProblems(second.data, tools, known).length) {
+        if ((second.data.actions ?? []).some((action) => action.tool !== 'ask_owner')) this.log('system', 'triage_recheck', address(row.message!.from),
+          'Re-read the connected tools: ' + (second.data.actions ?? []).map((action) => action.tool).join(' → '), undefined, 'TOOL_RECHECK', row.message, false);
+        return second.data;
+      }
+    }
+    const problems = this.planProblems(parsed.data, tools, known);
     if (!problems.length) return parsed.data;
     // Self-repair: the model gets the exact problems once; whatever is still invalid is dropped (and logged) by plannedActions.
     const repaired = triageDecision.safeParse(await this.askModel([prompt,
       'Your last plan had these problems: ' + JSON.stringify(problems) + '. Use only the tool names listed above with the arguments they ' +
       'describe, and return the whole corrected JSON.'].join('\n'), [row], 'triage', 1200));
-    return repaired.success ? repaired.data : parsed.data;
+    const final = repaired.success ? repaired.data : parsed.data;
+    // A step whose arguments are still wrong after the repair does not run (an address the email never contained, a missing required field).
+    const kept = (final.actions ?? []).filter((action) => {
+      const left = this.planProblems({ ...final, actions: [action] }, tools, known);
+      if (left.length) this.log('policy', 'plan_step_skipped', action.tool.slice(0, 80), `Skipped ${action.tool}: ${left.join('; ').slice(0, 240)}`, undefined,
+        'INVALID_TOOL_ARGUMENTS', row.message, false);
+      return !left.length;
+    });
+    return { ...final, actions: kept };
   }
 
   /** Problems in a planned action list: unknown tool names, or arguments that break a built-in tool's schema. */
-  private planProblems(decision: TriageDecision, tools: CatalogEntry[]) {
+  private planProblems(decision: TriageDecision, tools: CatalogEntry[], known?: string) {
     const problems: string[] = [];
     for (const action of decision.actions ?? []) {
+      const ambiguous = this.toolCandidates(action.tool, tools);
+      if (ambiguous.length > 1) { problems.push(`"${action.tool}" could be ${ambiguous.join(' or ')}: use the full name`); continue; }
       const name = this.toolName(action.tool, tools);
       if (!name) { problems.push(`"${action.tool}" is not a tool`); continue; }
       const schema = builtInArgs[name];
-      const result = schema ? schema.safeParse(action.args ?? {}) : z.record(z.unknown()).safeParse(action.args ?? {});
-      if (!result.success) problems.push(`${name}: ${result.error.issues.map((issue) => `${issue.path.join('.') || 'args'} ${issue.message}`).join('; ')}`);
+      if (schema) {
+        const result = schema.safeParse(action.args ?? {});
+        if (!result.success) problems.push(`${name}: ${result.error.issues.map((issue) => `${issue.path.join('.') || 'args'} ${issue.message}`).join('; ')}`);
+        continue;
+      }
+      // An owner-connected tool: check the arguments against the structure the app itself published.
+      const owned = tools.find((tool) => tool.key === name);
+      const found = schemaProblems(owned?.schema, action.args ?? {});
+      // Addresses and links are copied, never composed: each one must appear exactly in the email or the owner's sources.
+      if (known) for (const value of linksIn(action.args ?? {})) {
+        const exact = value.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!new RegExp(`(?<![\\w.+-])${exact}(?![\\w@-])`).test(known)) found.push(`${value} does not appear in the email or the owner's sources; copy it exactly`);
+      }
+      if (found.length) problems.push(`${name}: ${found.join('; ')}`);
     }
     return problems;
+  }
+
+  /**
+   * For each planned step, whether the owner's instruction asks for it (true), or it was added (false). Only side-effect steps are judged;
+   * reply, meeting and ask_owner are always kept. An unavailable check keeps the plan as it is (the rule already grounds it).
+   */
+  private async stepsAsked(row: Row, instruction: string, actions: PlannedAction[], tools: CatalogEntry[]) {
+    const judged = actions.map((action, index) => ({ index, action })).filter(({ action }) => !['reply', 'meeting', 'ask_owner'].includes(action.tool));
+    if (!judged.length) return actions.map(() => true);
+    const purpose = (tool: string) => builtInTools.find(([name]) => name === tool)?.[2] ?? tools.find((entry) => entry.key === tool)?.description ?? '';
+    const output = await this.askModel(['Compare a plan with the owner\'s instruction for the email (item 0).',
+      'OWNER\'S INSTRUCTION: ' + JSON.stringify(instruction.slice(0, 1500)),
+      'PLANNED STEPS: ' + JSON.stringify(judged.map(({ index, action }) => ({ step: index, tool: action.tool, what_the_tool_does: purpose(action.tool).slice(0, 200),
+        args: JSON.stringify(action.args).slice(0, 300) }))),
+      'For each step, asked=true when the instruction asks for what this step does (in any wording; one instruction may need several tools). asked=false',
+      'when the step does something the instruction does not mention, or repeats another step\'s job with a different tool.',
+      'Return JSON only: {"steps": [{"step": 0, "asked": true}]}'].join('\n'), [row], 'verify', 400) as { steps?: Array<{ step?: unknown; asked?: unknown }> } | null;
+    const verdicts = new Map((output?.steps ?? []).map((entry) => [Number(entry.step), entry.asked]));
+    return actions.map((_, index) => verdicts.get(index) === false ? false : true);
   }
 
   /** The catalog name for a planned tool: exact, or an owner tool named without its "tool."/"mcp.<server>." prefix. */
   private toolName(name: string, tools: CatalogEntry[]) {
     const plain = name.trim();
     if (builtInTools.some(([tool]) => tool === plain) || tools.some((tool) => tool.key === plain)) return plain;
-    return tools.find((tool) => tool.key.endsWith('.' + plain))?.key ?? null;
+    const candidates = this.toolCandidates(plain, tools);
+    // A shortened name that fits tools of two apps (create_issue in two trackers) is not guessed.
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
+  /** Owner tools a shortened name could mean ("create_issue", "linear.create_issue" for mcp.linear.create_issue). */
+  private toolCandidates(name: string, tools: CatalogEntry[]) {
+    const plain = name.trim();
+    if (builtInTools.some(([tool]) => tool === plain) || tools.some((tool) => tool.key === plain)) return [plain];
+    return tools.filter((tool) => tool.key.endsWith('.' + plain)).map((tool) => tool.key);
   }
 
   /** Whether the model's quoted basis really appears in a source it was given (normalized: case, spacing, punctuation). */
@@ -1020,7 +1105,8 @@ export class ProgramExecutor {
     const resolve = (name: string, args: Record<string, unknown>) => {
       const tool = this.toolName(name, tools);
       const schema = tool ? builtInArgs[tool] : undefined;
-      if (tool && (!schema || schema.safeParse(args).success)) return tool;
+      const owned = tool && !schema ? tools.find((entry) => entry.key === tool) : undefined;
+      if (tool && (schema ? schema.safeParse(args).success : !schemaProblems(owned?.schema, args).length)) return tool;
       this.log('policy', 'plan_step_skipped', name.slice(0, 80), tool ? `Skipped ${tool}: its arguments were invalid.` : `Skipped "${name.slice(0, 80)}": no such tool.`,
         undefined, tool ? 'INVALID_TOOL_ARGUMENTS' : 'UNKNOWN_TOOL', message, false);
       return null;
@@ -1038,6 +1124,17 @@ export class ProgramExecutor {
         ...(decision.meeting ? [{ tool: 'meeting', args: {} }] : []),
         ...(decision.reply ? [{ tool: 'reply', args: {} }] : []),
       ];
+    // Steps the owner's words do not ask for are dropped: a second model compares each side-effect step with the rule or the owner's steps.
+    const instruction = ownerSteps ?? rule?.instruction;
+    if (instruction && row) {
+      const asked = await this.stepsAsked(row, instruction, actions, tools);
+      for (const [index, action] of [...actions.entries()].reverse()) {
+        if (asked[index] !== false) continue;
+        this.log('policy', 'plan_step_skipped', action.tool, `Skipped ${action.tool}: ${ownerSteps ? 'your steps' : `rule "${rule!.title}"`} did not ask for it.`,
+          undefined, 'STEP_NOT_ASKED', message, false);
+        actions.splice(index, 1);
+      }
+    }
     const precedent = new Set(cases.flatMap((entry) => entry.workflow.map((step) => step.tool)));
     // Tools with side effects that neither a rule, the owner's steps, nor a remembered workflow sanctions.
     const ungrounded = [...new Set(actions.filter((action) => !['reply', 'meeting', 'ask_owner'].includes(action.tool) && !rule && !ownerSteps &&
@@ -1112,13 +1209,19 @@ export class ProgramExecutor {
    * For an email that continues a conversation, the model reads the whole thread (oldest first, the owner's own messages marked) and
    * answers the latest message, so follow-up questions are resolved in context. Returns false when the thread fails safety screening.
    */
-  private async loadThread(row: Row) {
+  /**
+   * Loads the conversation before an email into its row. Returns 'answered' when the owner already replied after it in the same
+   * thread (an assistant must not answer it again), false when an earlier message fails screening, true otherwise.
+   */
+  private async loadThread(row: Row): Promise<boolean | 'answered'> {
     const message = row.message!;
-    if (!(message.references?.length || /^\s*re\s*:/i.test(message.subject) || message.threadId !== message.id)) return true;
+    // Every thread is read, including one started by this email: Gmail names a thread after its first message, and the owner's
+    // reply may come after it.
     await this.context.charge();
     const thread = await this.engine.readMessages(this.context.mode, { threadId: message.threadId, keywords: [], limit: 30 }, this.context.signal)
       .catch((error) => { if (error instanceof Error && error.message === 'GMAIL_404') return []; throw error; });
     this.context.checkout();
+    if (thread.some((entry) => entry.id !== message.id && entry.sent && Date.parse(entry.receivedAt) >= Date.parse(message.receivedAt))) return 'answered';
     const earlier = thread.filter((entry) => entry.id !== message.id && Date.parse(entry.receivedAt) <= Date.parse(message.receivedAt));
     if (!earlier.length) return true;
     if (earlier.some((entry) => this.hostile(entry) || scanOutboundSecrets(entry.subject + '\n' + entry.text))) return false;
@@ -1216,8 +1319,14 @@ export class ProgramExecutor {
       if (message.sent || message.contextOnly || !sender) continue;
       if (machineSender(sender, message.headers)) { noise++; continue; }
       if (this.handled(message)) continue;
-      if (this.hostile(message) || scanOutboundSecrets(message.text) || verificationNotice.test(message.subject + '\n' + message.text) ||
-          !await this.loadThread(row)) {
+      const screened = !(this.hostile(message) || scanOutboundSecrets(message.text) || verificationNotice.test(message.subject + '\n' + message.text));
+      const thread = screened ? await this.loadThread(row) : false;
+      if (thread === 'answered') {
+        this.log('gmail', 'triage', `${sender} · ${sanitizeText(message.subject, 80).value}`, 'Skipped: you already replied in this thread.', undefined,
+          'ALREADY_ANSWERED', message);
+        continue;
+      }
+      if (!thread) {
         this.log('policy', 'triage', sender, 'Skipped: the email failed safety screening.', undefined, 'UNTRUSTED_CONTENT', message, false);
         continue;
       }
@@ -1335,15 +1444,23 @@ export class ProgramExecutor {
         default: {
           const tool = tools.find((entry) => entry.key === action.tool);
           if (!tool || !this.platform.tools) break;
+          // The same call (same tool, same arguments) for the same email runs once, even across runs; a different call to the same tool still runs.
+          const callId = sha256(canonicalJson({ tool: tool.key, args })).slice(0, 12);
           if (this.engine.store.sqlite.prepare(`SELECT 1 FROM agent_execution_logs WHERE agent_id=? AND message_id=? AND action_name='tool_call' AND verified=1
-            AND input_summary LIKE ?`).get(this.agent.id, message.id, tool.key + ' %')) break;
+            AND input_summary LIKE ?`).get(this.agent.id, message.id, `${tool.key} %call ${callId}`)) break;
           const shown = JSON.stringify(args).slice(0, 300);
+          const full = JSON.stringify(args);
+          if (full.length > 8000) {
+            this.log('system', 'tool_call', `${tool.key} · ${sender}`, 'Not called: the arguments are too large.', undefined, 'TOOL_PAYLOAD_TOO_LARGE', message, false);
+            this.noteAction(message, `could not call ${tool.key}: the arguments were too large; nothing was done with it`);
+            break;
+          }
           const hold = approvalNeeded(tool, args);
           if (hold) {
             // Money and other guarded calls wait for the owner with the exact arguments; approving runs them (runApprovedToolCalls).
-            const target = 'toolcall-' + sha256(this.agent.id + ':' + message.id + ':' + tool.key).slice(0, 24);
+            const target = 'toolcall-' + sha256(this.agent.id + ':' + message.id + ':' + tool.key + ':' + callId).slice(0, 24);
             if (!this.engine.store.sqlite.prepare("SELECT 1 FROM inbox_approvals WHERE json_extract(body,'$.proposed_action.target')=?").get(target)) {
-              const after = { agent_id: this.agent.id, tool: tool.key, arguments: shown, why: `Approval needed: ${hold}.`, sender, subject: sanitizeText(message.subject, 150).value,
+              const after = { agent_id: this.agent.id, tool: tool.key, arguments: full, why: `Approval needed: ${hold}.`, sender, subject: sanitizeText(message.subject, 150).value,
                 email_link: this.emailLink(message), rule: rule?.title ?? '' };
               const outcome = await this.context.execute({ kind: 'review', playbook: 'owner_tool_call', target, sourceId: message.id, threadId: message.threadId,
                 sourceReceivedAt: message.receivedAt, effectiveContact: sender, version: sha256(canonicalJson({ ...after, args })), after, requestedTier: 2,
@@ -1361,16 +1478,124 @@ export class ProgramExecutor {
             from: sender, subject: sanitizeText(message.subject, 200).value, received_at: message.receivedAt, link: this.emailLink(message),
             thread_id: message.threadId, message_id: message.id } });
           this.context.checkout();
-          this.log('system', 'tool_call', `${tool.key} · ${sender}`, (result.ok ? 'Done: ' : 'Failed: ') + result.detail, undefined,
+          this.log('system', 'tool_call', `${tool.key} · ${sender} · call ${callId}`, (result.ok ? 'Done: ' : 'Failed: ') + result.detail.slice(0, 500), undefined,
             result.ok ? 'OWNER_TOOL' : 'TOOL_CALL_FAILED', message, result.ok);
+          if (!result.ok) this.noteAction(message, `tried ${tool.key} but it failed (${result.detail.slice(0, 200)}); it did not happen`);
           if (result.ok) {
-            this.noteAction(message, `called ${tool.key} with ${shown}; it returned: ${result.detail.slice(0, 300)}`);
+            // What the app returned reaches the reply, so a lookup ("the order ships tomorrow") can be passed on accurately.
+            this.noteAction(message, `called ${tool.key} with ${shown}; it returned: ${result.detail.slice(0, 1500)}`);
             done.push({ tool: tool.key, summary: `Called ${tool.key} with ${Object.keys(args).slice(0, 8).join(', ') || 'the email details'}` });
           }
         }
       }
     }
     return done;
+  }
+
+  /**
+   * An app.call step: one of the owner's connected tools, once per input row (or once). Arguments are rendered from the row, checked
+   * against the tool's schema, and every address or link in them must appear in the row or the owner's request. The tool's approval
+   * limit applies, the same call never runs twice for the same row, and each row carries the tool's answer as "result" for later steps.
+   */
+  private async callApp(step: Extract<GenericStep, { op: 'app.call' }>): Promise<Row[]> {
+    const source = step.from ? this.rows(step.from) : undefined;
+    const tool = (await this.toolCatalog()).entries.find((entry) => entry.key === step.tool);
+    if (!tool || !this.platform.tools) {
+      this.log('system', 'tool_call', step.tool, 'Not called: this tool is not connected now (connect it on the Apps page).', undefined, 'TOOL_NOT_AVAILABLE', undefined, false);
+      this.toolFailures.add('TOOL_NOT_AVAILABLE');
+      return [];
+    }
+    const out: Row[] = [];
+    const resultsDb = this.engine.store.sqlite;
+    const cachedResult = resultsDb.prepare('SELECT output FROM agent_tool_results WHERE agent_id=? AND call_id=?');
+    const saveResult = resultsDb.prepare('INSERT OR IGNORE INTO agent_tool_results (agent_id, call_id, output) VALUES (?, ?, ?)');
+    for (const row of source?.rows ?? [{ fields: {} } as Row]) {
+      const missing = new Set<string>();
+      const args = this.renderAppArgs(step.args, tool.schema, row, source, missing) as Record<string, unknown>;
+      const message = row.message;
+      // A row field the arguments need but this item does not have: no call with a hole in it ("Refund for " with no order number).
+      if (missing.size) {
+        this.log('system', 'tool_call', `${tool.key}${message ? ' · ' + address(message.from) : ''}`, `Not called: this item has no ${[...missing].join(', ')}.`,
+          undefined, 'TOOL_VALUE_MISSING', message, false);
+        this.toolFailures.add('TOOL_VALUE_MISSING');
+        continue;
+      }
+      // A template that could not be filled is never sent to the app as literal braces.
+      if (/\{\{[^}]*\}\}/.test(JSON.stringify(args))) {
+        this.log('system', 'tool_call', `${tool.key}${message ? ' · ' + address(message.from) : ''}`, `Not called: ${JSON.stringify(args).match(/\{\{[^}]*\}\}/)![0]} could not be filled from this item.`,
+          undefined, 'TEMPLATE_UNFILLED', message, false);
+        this.toolFailures.add('TEMPLATE_UNFILLED');
+        continue;
+      }
+      const sender = message ? address(message.from) : '';
+      const label = `${tool.key}${sender ? ' · ' + sender : ''}`;
+      const known = [this.agent.goal_prompt, this.sourceText(row, 20_000), JSON.stringify(row.fields)].join('\n').toLowerCase();
+      const problems = schemaProblems(tool.schema, args);
+      for (const value of linksIn(args)) {
+        const exact = value.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!new RegExp(`(?<![\\w.+-])${exact}(?![\\w@-])`).test(known)) problems.push(`${value} is not in the item or the request`);
+      }
+      if (problems.length) {
+        this.log('system', 'tool_call', label, `Not called: ${problems.join('; ').slice(0, 300)}`, undefined, 'INVALID_TOOL_ARGUMENTS', message, false);
+        this.toolFailures.add('INVALID_TOOL_ARGUMENTS');
+        continue;
+      }
+      const rowKey = String(row.fields.message_id ?? row.fields.id ?? sha256(canonicalJson(row.fields)).slice(0, 16));
+      const callId = sha256(canonicalJson({ tool: tool.key, args, row: rowKey })).slice(0, 12);
+      const cached = cachedResult.get(this.agent.id, callId) as { output: string } | undefined;
+      if (cached) { out.push({ ...row, fields: { ...row.fields, result: cached.output } }); continue; }
+      const previous = this.engine.store.sqlite.prepare(`SELECT output_summary FROM agent_execution_logs WHERE agent_id=? AND action_name='tool_call' AND verified=1
+        AND input_summary LIKE ? ORDER BY rowid DESC LIMIT 1`).get(this.agent.id, `${tool.key} %call ${callId}`) as { output_summary: string } | undefined;
+      if (previous) { out.push({ ...row, fields: { ...row.fields, result: previous.output_summary.replace(/^Done: /, '') } }); continue; }
+      const full = JSON.stringify(args);
+      const target = 'toolcall-' + sha256(this.agent.id + ':' + callId).slice(0, 24);
+      const savedApproval = this.engine.store.sqlite.prepare("SELECT body FROM inbox_approvals WHERE json_extract(body,'$.proposed_action.target')=?").get(target) as
+        { body: string } | undefined;
+      if (savedApproval) {
+        const approval = JSON.parse(savedApproval.body) as Attention;
+        const after = approval.proposed_action.after;
+        if (approval.status === 'APPROVED' && after?.ran_at && after.result_verified === true) {
+          out.push({ ...row, fields: { ...row.fields, result: String(after.result ?? '') } });
+        } else if (['PENDING', 'EXECUTING'].includes(approval.status) || (approval.status === 'APPROVED' && !after?.ran_at)) {
+          this.pending.push(approval.approval_id);
+          this.deferredMail = true;
+        } else {
+          this.toolFailures.add(approval.status === 'APPROVED' ? 'TOOL_CALL_FAILED' : 'TOOL_APPROVAL_CLOSED');
+        }
+        continue;
+      }
+      const hold = approvalNeeded(tool, args);
+      if (hold) {
+        const after = { agent_id: this.agent.id, tool: tool.key, arguments: full, why: `Approval needed: ${hold}.`, sender, subject: message ? sanitizeText(message.subject, 150).value : '',
+          email_link: message ? this.emailLink(message) : '', rule: '' };
+        const outcome = await this.context.execute({ kind: 'review', playbook: 'owner_tool_call', target, sourceId: message?.id ?? 'row-' + rowKey, threadId: message?.threadId,
+          sourceReceivedAt: message?.receivedAt, effectiveContact: sender || undefined, version: sha256(canonicalJson({ ...after, args })), after, requestedTier: 2,
+          reason: 'OWNER_TOOL_APPROVAL', confidence: 1 });
+        if (outcome.approvalId) {
+          this.pending.push(outcome.approvalId);
+          this.deferredMail = true;
+        }
+        this.log('system', 'tool_call', label, outcome.approvalId ? `Waiting for your approval (${hold})` : 'The approval could not be queued',
+          outcome, 'OWNER_TOOL_APPROVAL', message, false);
+        continue;
+      }
+      await this.context.charge();
+      this.context.record('POLICY', { action: 'owner_tool', tool: tool.key, outcome: 'ALLOWED', rule_id: 'OWNER_TOOL' });
+      const called = await this.platform.tools.call(this.agent.inbox_id, tool, args, { rule: null, signal: this.context.signal, email: message ? {
+        from: sender, subject: sanitizeText(message.subject, 200).value, received_at: message.receivedAt, link: this.emailLink(message),
+        thread_id: message.threadId, message_id: message.id } : {} });
+      const output = called.output ?? called.detail.slice(0, 1500);
+      if (called.ok) saveResult.run(this.agent.id, callId, output);
+      this.context.checkout();
+      this.log('system', 'tool_call', `${tool.key} · call ${callId}`, (called.ok ? 'Done: ' : 'Failed: ') + called.detail.slice(0, 500), undefined,
+        called.ok ? 'OWNER_TOOL' : 'TOOL_CALL_FAILED', message, called.ok);
+      // A reply written later for this email may state what the app did or returned, and never that a failed call happened.
+      if (message) this.noteAction(message, called.ok ? `called ${tool.key} with ${full.slice(0, 300)}; it returned: ${called.detail.slice(0, 1500)}`
+        : `tried ${tool.key} but it failed (${called.detail.slice(0, 200)}); it did not happen`);
+      if (called.ok) out.push({ ...row, fields: { ...row.fields, result: output } });
+      else this.toolFailures.add('TOOL_CALL_FAILED');
+    }
+    return out;
   }
 
   /** Tool calls the owner approved (they waited because of the tool's approval limit) run once, with the exact arguments shown. */
@@ -1385,17 +1610,20 @@ export class ProgramExecutor {
     for (const approval of approved) {
       const after = approval.proposed_action.after ?? {};
       const tool = tools.find((entry) => entry.key === after.tool);
-      let args: Record<string, unknown> = {};
-      try { args = JSON.parse(String(after.arguments ?? '{}')) as Record<string, unknown>; } catch { /* the stored arguments are shown to the owner as JSON */ }
+      let args: Record<string, unknown> | undefined;
+      try { args = z.record(z.unknown()).parse(JSON.parse(String(after.arguments))); } catch { /* Reject unreadable stored arguments. */ }
       this.context.checkout();
       await this.context.charge();
-      const result = tool ? await this.platform.tools.call(this.agent.inbox_id, tool, args, { rule: after.rule ? String(after.rule) : null, signal: this.context.signal,
+      const result = tool && args && !schemaProblems(tool.schema, args).length
+        ? await this.platform.tools.call(this.agent.inbox_id, tool, args, { rule: after.rule ? String(after.rule) : null, signal: this.context.signal,
         email: { from: String(after.sender ?? ''), subject: String(after.subject ?? ''), received_at: approval.proposed_action.sourceReceivedAt ?? '', link: String(after.email_link ?? ''),
-          thread_id: approval.proposed_action.threadId ?? '', message_id: approval.proposed_action.sourceId } }) : { ok: false, detail: 'TOOL_NOT_AVAILABLE' };
+          thread_id: approval.proposed_action.threadId ?? '', message_id: approval.proposed_action.sourceId } })
+        : { ok: false, detail: tool ? 'INVALID_TOOL_ARGUMENTS' : 'TOOL_NOT_AVAILABLE' };
       this.context.checkout();
       const current = this.engine.store.approval(approval.approval_id);
       if (current) this.engine.store.updateApproval({ ...current, proposed_action: { ...current.proposed_action,
-        after: { ...current.proposed_action.after, ran_at: new Date().toISOString(), result: result.detail.slice(0, 300) } } });
+        after: { ...current.proposed_action.after, ran_at: new Date().toISOString(), result: result.output ?? result.detail.slice(0, 1500), result_verified: result.ok } } });
+      if (!result.ok) this.toolFailures.add('TOOL_CALL_FAILED');
       this.platform.log({ userId: this.agent.user_id, agentId: this.agent.id, runId: this.context.runId, service: 'system', action: 'tool_call',
         input: `${String(after.tool)} · ${String(after.sender ?? '')}`, output: (result.ok ? 'Approved and done: ' : 'Approved but failed: ') + result.detail,
         verdict: 'GATE_TIER_2', ruleId: result.ok ? 'OWNER_APPROVED_TOOL' : 'TOOL_CALL_FAILED', verified: result.ok, messageId: approval.proposed_action.sourceId,
@@ -1555,15 +1783,51 @@ export class ProgramExecutor {
       traceStepHash: (outcome?.checkStep ?? outcome?.policyStep ?? step)?.step_hash });
   }
 
-  private render(template: string, row?: Row, source?: StepResult) {
-    return template.replace(/\{\{\s*([a-zA-Z_ ]{1,40})\s*\}\}/g, (_match, raw: string) => {
-      const name = key(raw);
-      if (name === 'count') return String(source?.rows.length ?? 0);
+  private templateValue(name: string, path: string, row?: Row, source?: StepResult, structured = false): unknown {
+    if (!path) {
+      if (name === 'count') return source?.rows.length ?? 0;
       if (name === 'date') return this.today();
       if (name === 'summary') return this.summary || '(no matching items)';
       if (name === 'rows') return (source?.rows ?? []).slice(0, 25).map((entry) => '• ' + this.rowLine(entry)).join('\n');
-      return row ? String(lookup(row, name) ?? '') : '';
-    });
+    }
+    let value: unknown = row ? lookup(row, name) : undefined;
+    if (typeof value === 'string' && (path || (structured && name === 'result'))) {
+      try { value = JSON.parse(value); } catch { if (path) return undefined; }
+    }
+    for (const part of path.split('.').slice(1)) {
+      value = value && typeof value === 'object' && Object.hasOwn(value, part) ? (value as Record<string, unknown>)[part] : undefined;
+    }
+    return value;
+  }
+
+  private templateText(value: unknown) {
+    return value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+
+  private render(template: string, row?: Row, source?: StepResult) {
+    return template.replace(toolTemplate, (_token, name: string, path: string) => this.templateText(this.templateValue(key(name), path, row, source)));
+  }
+
+  private renderAppArgs(value: unknown, schema: ToolSchema | undefined, row: Row, source: StepResult | undefined, missing: Set<string>): unknown {
+    if (typeof value === 'string') {
+      for (const [token, name, path] of value.matchAll(toolTemplate)) {
+        const field = key(name);
+        const selected = this.templateValue(field, path, row, source, true);
+        if (selected === undefined || (selected === '' && (path || !['rows', 'summary'].includes(field)))) missing.add(field + path);
+        if (token === value) {
+          // A whole placeholder keeps the selected value's type. Coerce scalars only for an explicit destination type.
+          if (schema?.type === 'string' && (typeof selected === 'number' || typeof selected === 'boolean')) return String(selected);
+          if ((schema?.type === 'number' || schema?.type === 'integer') && typeof selected === 'string' && /^-?\d+(?:\.\d+)?$/.test(selected)) return Number(selected);
+          if (schema?.type === 'boolean' && (selected === 'true' || selected === 'false')) return selected === 'true';
+          return selected;
+        }
+      }
+      return this.render(value, row, source);
+    }
+    if (Array.isArray(value)) return value.map((entry) => this.renderAppArgs(entry, schema?.items, row, source, missing));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
+      .map(([name, entry]) => [name, this.renderAppArgs(entry, schema?.properties?.[name], row, source, missing)]));
+    return value;
   }
 
   /** One readable line for any row: sender and subject for mail, otherwise its own fields (no fixed field names). */
@@ -1595,30 +1859,37 @@ export class ProgramExecutor {
   }
 
   private hostile(message: ReaderMessage) {
-    const content = [message.subject, message.text, message.html ?? ''].join('\n');
-    return scanPromptInjection(content).detected || Boolean(message.threatSignals?.length) ||
+    return screenMail({ subject: message.subject, text: message.text, html: message.html }).detected ||
+      Boolean(message.threatSignals?.some((signal) => !informationalSignal(signal))) ||
       Boolean(message.replyTo && address(message.replyTo) !== address(message.from));
   }
 
   async run() {
     const program = this.agent.workflow_plan.params.program ?? [];
     if (program.some((step) => !this.hasStepScope(step))) throw new Error('MCP_SCOPE_REQUIRED');
+    // Tool calls the owner approved since the last run (app.call steps over their approval limit) run first, exactly as approved.
+    if (program.some((step) => step.op === 'app.call')) await this.runApprovedToolCalls();
     try {
-      for (const step of program) {
-        await this.step(step);
+      for (const [index, step] of program.entries()) {
+        await this.step(step, program.slice(0, index));
         // A recipe with no new emails to act on stops right after its trigger.
         if (step.id === this.hooks.triggerId && !this.results.get(step.id)?.rows.length) break;
       }
       // Only model-authored programs are reviewed by the model; offline plans and saved recipes run exactly as compiled.
       // The inbox assistant decides everything per email itself. A review would read "no new mail" as unfinished work and keep
       // appending steps (searches, generic draft templates) to a standing agent's plan, so assistant programs are never reviewed.
-      if (this.hooks.review !== false && this.engine.agent.mode === 'llm' && this.agent.workflow_plan.planner === 'llm-planner' &&
+      if (!this.blockedToolSteps.size && !this.toolFailures.size && this.hooks.review !== false &&
+        this.engine.agent.mode === 'llm' && this.agent.workflow_plan.planner === 'llm-planner' &&
         !program.some((step) => step.op === 'inbox.assist')) await this.review(program);
     } catch (error) {
-      if (error instanceof PickerRequired) return { pending: [], phase: 'awaiting_photo_selection', notes: [error.uri], observed: this.observed(program), mailCursor: undefined };
+      if (error instanceof PickerRequired) return { pending: [], phase: 'awaiting_photo_selection', notes: [error.uri], observed: this.observed(program),
+        mailCursor: undefined, failures: [...this.toolFailures] };
       throw error;
     }
-    return { pending: [...this.pending], phase: this.pending.length ? 'awaiting_review' : 'start', notes: [...this.ops.flags], observed: this.observed(program), mailCursor: this.deferredMail ? undefined : this.mailCursor };
+    // A watcher retries deferred mail on its next run; a one-shot agent has no next run, so the skipped mail is reported.
+    const unfinished = this.deferredMail && !this.pending.length && this.agent.schedule_mode === 'one_shot' ? ['MAIL_NOT_FINISHED'] : [];
+    return { pending: [...this.pending], phase: this.pending.length ? 'awaiting_review' : 'start', notes: [...this.ops.flags], observed: this.observed(program),
+      mailCursor: this.deferredMail ? undefined : this.mailCursor, failures: [...this.toolFailures, ...unfinished] };
   }
 
   /** Message ids and fields the trigger search saw, kept so a recipe can be learned and backtested against this run. */
@@ -1653,7 +1924,8 @@ export class ProgramExecutor {
           Record<string, RowKind>;
         for (const entry of executed) if ('from' in entry && entry.from && kinds[entry.id] === 'other') kinds[entry.id] = kinds[entry.from] ?? 'other';
         decision = await llmReview(this.engine.agent, this.agent.goal_prompt, executed, this.observations(), undefined, kinds,
-          (call) => this.context.recordModel({ event: 'AGENT_MODEL_CALL', phase: call.phase, status: call.status, round }, call.usage), this.context.signal);
+          (call) => this.context.recordModel({ event: 'AGENT_MODEL_CALL', phase: call.phase, status: call.status, round }, call.usage), this.context.signal,
+          (await this.toolCatalog()).entries);
       } catch (error) {
         this.context.checkout();
         this.log('system', 'llm_review', `round ${round}`, 'Review unavailable: ' + (error instanceof Error ? error.message : 'error'), undefined, 'REVIEW_SKIPPED');
@@ -1702,8 +1974,11 @@ export class ProgramExecutor {
         return;
       }
       this.logReview(round, decision.reasoning, added, decision.issues);
-      for (const entry of added) await this.step(entry);
-      executed.push(...added);
+      for (const entry of added) {
+        await this.step(entry, executed);
+        executed.push(entry);
+      }
+      if (this.blockedToolSteps.size || this.toolFailures.size) return;
     }
   }
 
@@ -1716,11 +1991,10 @@ export class ProgramExecutor {
   private saveExtendedPlan(added: GenericStep[]) {
     const current = this.platform.agent(this.agent.id)!;
     const usedServices = added.map((entry) => opService[entry.op]).filter((service) => service !== 'system');
+    const previous = current.workflow_plan.params.program ?? [];
     const plan = { ...current.workflow_plan, services: [...new Set([...current.workflow_plan.services, ...usedServices])],
-      params: { ...current.workflow_plan.params, program: [...current.workflow_plan.params.program ?? [], ...added] },
-      steps: [...current.workflow_plan.steps, ...added.map((entry) => ({ id: entry.id, service: opService[entry.op], action: entry.op.replace('.', '_'),
-        label: describeStep(entry).slice(0, 160), depends_on: 'from' in entry && entry.from ? [entry.from] : [],
-        tier_hint: (entry.op === 'mail.draft_replies' || entry.op === 'mail.send' || entry.op === 'calendar.schedule_meetings' || entry.op === 'inbox.assist' ? 2 : 0) as 0 | 2 }))] };
+      params: { ...current.workflow_plan.params, program: [...previous, ...added] },
+      steps: [...current.workflow_plan.steps, ...added.map((entry, index) => describeWorkflowStep(entry, [...previous, ...added.slice(0, index)]))] };
     const valid = workflowPlanSchema.safeParse(plan);
     return valid.success && Boolean(this.platform.updatePlan(this.agent.id, valid.data, this.context.runId));
   }
@@ -1744,10 +2018,15 @@ export class ProgramExecutor {
     return folder ? (await this.ops.ensureFolderPath(folder)).key : null;
   }
 
-  private async step(step: GenericStep) {
+  private async step(step: GenericStep, previous: readonly GenericStep[] = []) {
     this.context.checkout();
     const notes: string[] = [];
     let result: StepResult = { rows: [], notes };
+    if (stepDependencies(step, previous).some((dependency) => this.blockedToolSteps.has(dependency))) {
+      this.blockedToolSteps.add(step.id);
+      this.results.set(step.id, result);
+      return;
+    }
     switch (step.op) {
       case 'mail.search': {
         const now = Date.parse(this.context.mode === 'sandbox' ? sandboxClock : new Date().toISOString());
@@ -1854,6 +2133,7 @@ export class ProgramExecutor {
           result.rows.push({ ...row, hasThreadContext: true,
             text: recent.map((message) => this.sourceText({ fields: {}, message })).join('\n\n').slice(0, 12000) });
         }
+        this.log('gmail', 'read_thread', describeStep(step), `${threads.size} thread(s) read for ${result.rows.length} row(s)`);
         break;
       }
       case 'branch': {
@@ -1867,6 +2147,7 @@ export class ProgramExecutor {
         }
         const matches = new Set(matched);
         result.rows = input.filter((row) => matches.has(row) === (step.when === 'match'));
+        this.log('system', 'branch', describeStep(step), `${result.rows.length} of ${input.length} rows ${step.when === 'match' ? 'match' : 'do not match'}`);
         break;
       }
       case 'calendar.check_availability': {
@@ -1971,7 +2252,9 @@ export class ProgramExecutor {
         const source = this.rows(step.from);
         await this.ensureFields(source.rows, step.fields, step.instructions);
         result = { rows: source.rows, notes };
-        if (!this.modelEnabled) this.log('system', 'extract', describeStep(step), 'Offline mode: only "Label: value" fields were read (no AI model configured)');
+        this.log('system', 'extract', describeStep(step), this.modelEnabled
+          ? `${step.fields.join(', ')} read from ${source.rows.length} row(s); ${source.rows.filter((row) => step.fields.every((name) => String(lookup(row, name) ?? '').trim())).length} complete`
+          : 'Offline mode: only "Label: value" fields were read (no AI model configured)');
         break;
       }
       case 'classify': {
@@ -2078,6 +2361,8 @@ export class ProgramExecutor {
         await this.ensureFields(source.rows, step.columns);
         const outcome = await this.ops.appendRows(step.title, step.tab, source.rows.map((row) => columns.map((column) => lookup(row, column))),
           hasSource ? sourceColumn ?? 'Source ID' : undefined, message?.id, columns, message?.threadId);
+        // A verified write (new rows, or rows already there from an earlier run) is a completed action a reply may mention.
+        this.noteRows(source.rows, `recorded this email in the Google Sheet "${step.title}"`);
         result = { rows: source.rows, notes: [`appended ${outcome.appended}`] };
         break;
       }
@@ -2093,6 +2378,7 @@ export class ProgramExecutor {
         const message = rows.length === 1 ? rows[0].message : undefined;
         const outcome = await this.ops.upsertRows(step.title, step.tab, step.key_column, columns,
           rows.map((row) => columns.map((column) => lookup(row, column))), message?.id, message?.threadId);
+        this.noteRows(source.rows, `recorded this email in the Google Sheet "${step.title}"`);
         result = { rows: source.rows, notes: [`updated ${outcome.updated}; appended ${outcome.appended}`] };
         break;
       }
@@ -2123,6 +2409,7 @@ export class ProgramExecutor {
           if (await this.context.read('calendar', id) || this.context.mode === 'sandbox' &&
             (await this.context.read('calendar', 'siftvane-reminder-' + suffix) || await this.context.read('calendar', 'clam-reminder-' + suffix))) {
             this.log('calendar', 'add_reminder', `${title} on ${date}`, 'Reminder already scheduled', undefined, 'ALREADY_CURRENT', row.message);
+            if (row.message) this.noteAction(row.message, `added a calendar reminder "${title}" on ${date}`);
             added++;
             continue;
           }
@@ -2142,12 +2429,20 @@ export class ProgramExecutor {
             version: sha256(canonicalJson(event)), after: event, expectedBefore: null, requestedTier: 0, confidence: 1, threadId: row.message?.threadId };
           if (!this.hasWriteCapacity(action)) break;
           const outcome = await this.context.execute(action);
-          if (outcome.verified) added++;
+          if (outcome.verified) {
+            added++;
+            if (row.message) this.noteAction(row.message, `added a calendar reminder "${title}" on ${date}`);
+          }
           this.log('calendar', 'add_reminder', `${title} on ${date}`, outcome.verified ? 'Reminder verified' : outcome.outcome || outcome.decision, outcome);
         }
         if (!added && !source.rows.some((row) => /^\d{4}-\d{2}-\d{2}/.test(String(lookup(row, step.date_field))))) {
           this.log('calendar', 'add_reminders', describeStep(step), `No rows had a ${step.date_field} date`);
         }
+        break;
+      }
+      case 'app.call': {
+        result = { rows: await this.callApp(step), notes };
+        if (!result.rows.length) this.blockedToolSteps.add(step.id);
         break;
       }
       case 'mail.label': {
@@ -2156,7 +2451,10 @@ export class ProgramExecutor {
           const id = row.message!.id;
           const before = await this.context.read('mail', id) as { labels?: string[] } | null;
           const current = before?.labels ?? row.message!.labels;
-          if (current.includes(step.label)) continue;
+          if (current.includes(step.label)) {
+            this.log('gmail', 'label_message', `${step.label} → ${row.fields.subject}`, 'Label already present', undefined, 'ALREADY_CURRENT', row.message);
+            continue;
+          }
           const after = { labels: [...current, step.label].sort() };
           const outcome = await this.context.execute({ kind: 'mail', playbook: 'agent_label', target: id, sourceId: id, threadId: row.message!.threadId,
             version: sha256(canonicalJson(after)), after, requestedTier: 0, confidence: 1 });
