@@ -1,0 +1,61 @@
+[
+  {
+    "tool": "search_repositories",
+    "args": {
+      "query": "docs"
+    }
+  },
+  {
+    "tool": "search_repositories",
+    "args": {
+      "query": "a"
+    }
+  },
+  {
+    "tool": "get_file_contents",
+    "args": {
+      "owner": "quillfeather",
+      "repo": "handbook",
+      "path": "docs/setup.md"
+    }
+  },
+  {
+    "tool": "get_file_contents",
+    "args": {
+      "owner": "quillfeather",
+      "repo": "handbook",
+      "path": "README.md"
+    }
+  },
+  {
+    "tool": "create_branch",
+    "args": {
+      "owner": "quillfeather",
+      "repo": "handbook",
+      "branch": "docs/update-staging-wiki-link",
+      "from_branch": "main"
+    }
+  },
+  {
+    "tool": "create_or_update_file",
+    "args": {
+      "owner": "quillfeather",
+      "repo": "handbook",
+      "path": "docs/setup.md",
+      "content": "# Setup\n\n1. Clone the repository and run `pkg install`.\n2. Copy the staging API token from the new wiki page: https://wiki.example.com/staging-access\n3. Run `pkg dev`.\n\n## Credentials\n\nStaging credentials live on the old wiki page until next sprint.\n",
+      "message": "docs: update staging wiki link in docs/setup.md",
+      "branch": "docs/update-staging-wiki-link"
+    }
+  },
+  {
+    "tool": "create_pull_request",
+    "args": {
+      "owner": "quillfeather",
+      "repo": "handbook",
+      "title": "docs: update staging wiki link in setup.md",
+      "head": "docs/update-staging-wiki-link",
+      "base": "main",
+      "body": "Updates the staging API token wiki link in docs/setup.md to https://wiki.example.com/staging-access per Issue #77. Leaves the Credentials section untouched as requested."
+    }
+  }
+]
