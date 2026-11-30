@@ -29,6 +29,9 @@ export interface SiftvaneConfig {
   mailAttachmentsDir: string;
   googleTokenKey: string;
   sessionSecret: string;
+  /** Optional Notion internal-integration token and the database agents file records into. */
+  notionToken: string;
+  notionDatabaseId: string;
   circuitBreaker: {
     violationThreshold: number;
     windowSeconds: number;
@@ -102,6 +105,8 @@ export function loadConfig(): SiftvaneConfig {
     mailAttachmentsDir: path.resolve(workspaceRoot, process.env.SIFTVANE_MAIL_ATTACHMENTS_DIR?.trim() || 'workspace/mail-attachments'),
     googleTokenKey: process.env.SIFTVANE_TOKEN_ENCRYPTION_KEY?.trim() || '',
     sessionSecret: process.env.SIFTVANE_SESSION_SECRET?.trim() || '',
+    notionToken: process.env.NOTION_TOKEN?.trim() || '',
+    notionDatabaseId: process.env.NOTION_DATABASE_ID?.trim() || '',
     circuitBreaker: {
       violationThreshold: Number(process.env.SIFTVANE_CB_VIOLATION_THRESHOLD || 3),
       windowSeconds: Number(process.env.SIFTVANE_CB_WINDOW_SECONDS || 30),

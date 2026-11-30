@@ -4,12 +4,26 @@ import { address } from './reader.js';
 import { evaluateWorkspaceAction } from '../workspace/policy.js';
 
 /** Senders that are machines (no human reads a reply): no-reply and notification addresses, or bulk mail headers. */
-export function automatedSender(from: string, headers?: Record<string, string>) {
-  const local = from.split('@')[0]?.toLowerCase() ?? '';
-  if (/^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|mailer-daemon|postmaster|bounces?|orders?|receipts?|alerts?|updates?|news(?:letter)?s?|marketing|automated|auto-?confirm|billing|invoices?|statements?)(?:[+._-].*)?$/.test(local)) return true;
+/** Bulk or auto-generated mail, from its headers (List-Unsubscribe, Auto-Submitted, Precedence). */
+function bulkHeaders(headers?: Record<string, string>) {
   const names = Object.keys(headers ?? {}).map((name) => name.toLowerCase());
   return names.includes('list-unsubscribe') || Object.entries(headers ?? {}).some(([name, value]) =>
     name.toLowerCase() === 'auto-submitted' && value.trim() !== '' && value.trim().toLowerCase() !== 'no') || /^(?:bulk|list|auto_reply)$/i.test(Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'precedence')?.[1] ?? '');
+}
+
+/**
+ * Only unambiguous machines: no-reply and bounce addresses, or bulk/auto-submitted headers. Role addresses such as billing@,
+ * invoices@ or orders@ are often real suppliers and customers, so the inbox assistant lets the model judge those.
+ */
+export function machineSender(from: string, headers?: Record<string, string>) {
+  const local = from.split('@')[0]?.toLowerCase() ?? '';
+  return /^(?:no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster|bounces?)(?:[+._-].*)?$/.test(local) || bulkHeaders(headers);
+}
+
+export function automatedSender(from: string, headers?: Record<string, string>) {
+  const local = from.split('@')[0]?.toLowerCase() ?? '';
+  if (/^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|mailer-daemon|postmaster|bounces?|orders?|receipts?|alerts?|updates?|news(?:letter)?s?|marketing|automated|auto-?confirm|billing|invoices?|statements?)(?:[+._-].*)?$/.test(local)) return true;
+  return bulkHeaders(headers);
 }
 
 function verdict(decision: PolicyVerdict['decision'], tier: Tier, ruleId: string, reason: string): PolicyVerdict {

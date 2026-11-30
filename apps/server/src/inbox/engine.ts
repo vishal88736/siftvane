@@ -3,7 +3,8 @@ import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { inboxCalendarSchema, type HandoffInput, type InboxPolicy, type InboxStage } from '@siftvane/shared';
+import { inboxCalendarSchema, scanPromptInjection, type HandoffInput, type InboxPolicy, type InboxStage } from '@siftvane/shared';
+import { sanitizeText } from '../workspace/sanitize.js';
 import { HandoffService, type HandoffResult } from '../handoffs/service.js';
 import { caseForThread } from '../handoffs/cases.js';
 import type { ReaderMessage } from '../sandbox/seed.js';
@@ -27,13 +28,13 @@ const errorCode = (error: unknown) => {
 };
 
 const meetFor = (mode: Mode, action: SafeAction, actual: Snapshot) =>
-  mode !== 'sandbox' && action.kind === 'calendar' && action.playbook === 'meeting_booking'
+  mode !== 'sandbox' && action.kind === 'calendar' && (action.playbook === 'meeting_booking' || action.withMeet === true)
     ? googleMeetUrl(actual?.meet_url) : undefined;
 
 function verifiedAction(mode: Mode, action: SafeAction, actual: Snapshot, expected: Snapshot) {
   return matchesTarget(mode, action.kind, actual, expected) &&
     (mode === 'sandbox' || !action.requireThread || !action.threadId || (actual?.delivery as Claim['delivery'])?.thread_id === action.threadId) &&
-    (mode === 'sandbox' || action.kind !== 'calendar' || action.playbook !== 'meeting_booking' ||
+    (mode === 'sandbox' || action.kind !== 'calendar' || (action.playbook !== 'meeting_booking' && action.withMeet !== true) ||
     Boolean(meetFor(mode, action, actual) && (!expected?.meet_url || actual?.meet_url === expected.meet_url)));
 }
 
@@ -800,7 +801,7 @@ export class InboxEngine extends EventEmitter {
   }
 
   private applyApprovalDecision(id: string, decision: ApprovalDecision) {
-    return this.resolveApproval(id, decision.approve, decision.edit, decision.calendarEdit, decision.batchEdits, decision.delivery);
+    return this.resolveApproval(id, decision.approve, decision.edit, decision.calendarEdit, decision.batchEdits, decision.delivery, decision.answer);
   }
 
   replacePendingReply(previous: Attention, text: string) {
@@ -840,9 +841,11 @@ export class InboxEngine extends EventEmitter {
   }
 
   resolveApproval(id: string, approved: boolean, edit?: { subject: string; text: string }, calendarEdit?: { start: string; end: string },
-    batchEdits?: { subject: string; text: string }[], delivery?: 'draft' | 'send') {
+    batchEdits?: { subject: string; text: string }[], delivery?: 'draft' | 'send', answer?: string) {
     const row = this.store.approval(id);
     if (!row || row.status !== 'PENDING') throw new Error('APPROVAL_NOT_PENDING');
+    const ownerQuestion = row.proposed_action.playbook === 'owner_question';
+    if (answer !== undefined && (!ownerQuestion || !approved)) throw new Error('INVALID_APPROVAL_ANSWER');
     if (Date.parse(row.expires_at) <= Date.now()) {
       this.store.updateApproval({ ...row, status: 'EXPIRED' });
       throw new Error('APPROVAL_EXPIRED');
@@ -863,6 +866,17 @@ export class InboxEngine extends EventEmitter {
           this.store.updateApproval({ ...row, status: 'APPROVED' });
         });
       });
+    }
+    if (approved && ownerQuestion) {
+      // The answer is untrusted only in the sense that it reaches a model prompt; it is the owner's own instruction.
+      const text = sanitizeText(answer ?? '', 2000).value.trim();
+      if (!text) throw new Error('OWNER_ANSWER_REQUIRED');
+      if (scanPromptInjection(text).detected) throw new Error('OWNER_ANSWER_INVALID');
+      this.guard();
+      this.store.updateApproval({ ...row, status: 'APPROVED', proposed_action: { ...row.proposed_action,
+        after: { ...row.proposed_action.after, answer: text, answered_at: new Date().toISOString() } } });
+      this.emit('state', { approval: id });
+      return null;
     }
     if (!approved || row.proposed_action.kind === 'review') {
       this.store.updateApproval({ ...row, status: approved ? 'APPROVED' : 'REJECTED' });

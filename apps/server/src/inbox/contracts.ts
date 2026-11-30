@@ -34,6 +34,8 @@ export interface SafeAction {
   externalGuests?: boolean;
   meetingOffer?: MeetingSlot & { agentId: string; receivedAt: string; sentAt?: string };
   notifyCalendarGuests?: boolean;
+  /** Create the event with a Google Meet conference (verified before any guest is invited). */
+  withMeet?: boolean;
   senderAutonomy?: { mode: Exclude<AutonomyMode, 'approval'>; verified: boolean };
   expectedBefore?: Snapshot;
   relatedPlaybooks?: string[];
@@ -160,6 +162,8 @@ export interface ApprovalDecision {
   calendarEdit?: { start: string; end: string };
   batchEdits?: { subject: string; text: string }[];
   delivery?: 'draft' | 'send';
+  /** The owner's answer to an owner_question approval. */
+  answer?: string;
 }
 
 export interface Attention {

@@ -193,6 +193,7 @@ export function registerInboxRoutes(app: FastifyInstance, inbox: InboxEngine, co
         calendarEdit: z.object({ start: z.string().datetime({ offset: true }), end: z.string().datetime({ offset: true }) }).strict().optional(),
         edit: mailEdit.optional(),
         batchEdits: z.array(mailEdit).min(1).max(10).optional(),
+        answer: z.string().trim().min(1).max(2000).optional(),
       }).strict().parse(request.body);
       const item = inbox.store.approval(id);
       if (item?.mode !== selectedMode(request)) throw new Error('APPROVAL_NOT_AVAILABLE');

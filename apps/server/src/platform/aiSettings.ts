@@ -9,11 +9,13 @@ export const providerModels: Record<AgentProvider, string[]> = {
   openai: ['gpt-4o-mini', 'gpt-4.1'],
   anthropic: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'],
   groq: ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile'],
+  bedrock: ['openai.gpt-oss-120b-1:0', 'deepseek.v3.2', 'mistral.mistral-large-3-675b-instruct', 'us.anthropic.claude-sonnet-4-6', 'us.anthropic.claude-haiku-4-5-20251001-v1:0', 'us.amazon.nova-pro-v1:0', 'us.amazon.nova-2-lite-v1:0'],
   ollama: ['qwen2.5:7b', 'llama3.1:8b'],
 };
 
 const keyNames: Record<Exclude<AgentProvider, 'ollama'>, string> = {
   gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', groq: 'GROQ_API_KEY',
+  bedrock: 'AWS_BEARER_TOKEN_BEDROCK',
 };
 
 type Row = { provider: string; model: string; endpoint: string | null; key_data: string | null; key_iv: string | null; key_tag: string | null; updated_at: string };
@@ -57,6 +59,8 @@ export class AiSettings {
     if (choice.provider === 'off') return resolveAgentConfig({ SIFTVANE_AGENT_MODE: 'offline-smoke' });
     const env: Record<string, string> = { SIFTVANE_AGENT_MODE: 'llm', SIFTVANE_LLM_PROVIDER: choice.provider };
     if (choice.model) env.SIFTVANE_LLM_MODEL = choice.model;
+    // The Bedrock region comes from the server environment; the website only stores the key and model.
+    if (choice.provider === 'bedrock' && process.env.AWS_REGION) env.AWS_REGION = process.env.AWS_REGION;
     if (choice.provider === 'ollama') env.OLLAMA_BASE_URL = choice.endpoint || 'http://127.0.0.1:11434';
     else if (key) env[keyNames[choice.provider]] = key;
     else throw new Error('AI_KEY_REQUIRED');
@@ -108,7 +112,7 @@ export class AiSettings {
   async test(config: AgentConfig) {
     const started = Date.now();
     try {
-      const output = await callModel(config, 'Reply with JSON only: {"ok": true}', undefined, 50) as { ok?: unknown };
+      const output = await callModel(config, 'Reply with JSON only: {"ok": true}', undefined, 600) as { ok?: unknown };
       return { ok: output?.ok === true, latency_ms: Date.now() - started, error: output?.ok === true ? null : 'UNEXPECTED_ANSWER' };
     } catch (error) {
       return { ok: false, latency_ms: Date.now() - started, error: error instanceof Error ? error.message : 'MODEL_UNAVAILABLE' };

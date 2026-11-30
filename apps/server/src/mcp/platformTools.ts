@@ -126,6 +126,19 @@ export function registerPlatformTools(server: McpServer, args: {
     text: z.string().max(4000),
   }, ({ text }) => workflow('set_business_profile', 'agent:manage', async () => { inbox.guard(); return platform.setBusinessProfile(grant.inboxId, text); }));
 
+  server.tool('list_skills', "List the skills learned from the user's recorded email workflows (name, title, description). Each skill is a " +
+    'SKILL.md describing when it applies, the ordered tool steps with where each argument comes from, the reply, and when to ask the owner.', {},
+  () => workflow('list_skills', 'agent:manage', async () => ({ skills: platform.skills.list(grant.inboxId)
+    .map((skill) => ({ name: skill.slug, title: skill.title, description: skill.description, updated_at: skill.updated_at })) })));
+
+  server.tool('get_skill', 'Read one learned skill as SKILL.md (by its name from list_skills), to learn how the user handles that kind of email.', {
+    name: z.string().trim().min(1).max(80),
+  }, ({ name }) => workflow('get_skill', 'agent:manage', async () => {
+    const skill = platform.skills.get(grant.inboxId, name);
+    if (!skill) throw new Error('SKILL_NOT_AVAILABLE');
+    return { name: skill.slug, markdown: skill.markdown };
+  }));
+
   server.tool('get_behavior_profile', "Read the user's behavior.md: which mail they reply to and how they write, learned from their own " +
     'sent replies and edited by them. Agents follow it when deciding what to answer and how.', {},
   () => workflow('get_behavior_profile', 'agent:manage', async () => platform.behaviorProfile(grant.inboxId)));

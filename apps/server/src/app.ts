@@ -18,8 +18,11 @@ import { registerMcpRoutes } from './mcp/server.js';
 import { verificationRedirects } from './mcp/verification.js';
 import { MissionRunner } from './platform/runner.js';
 import { registerPlatformRoutes } from './platform/routes.js';
+import { McpDirectory } from './platform/directory.js';
 import { AiSettings } from './platform/aiSettings.js';
 import { PlatformService } from './platform/service.js';
+import { LiveNotionClient } from './workspace/notion.js';
+import { ToolRegistry } from './platform/tools.js';
 import { LiveGoogleWorkspaceAdapter } from './workspace/adapters.js';
 
 export interface SiftvaneRuntime {
@@ -41,6 +44,11 @@ export async function createSiftvaneApp(overrides?: {
   config?: Partial<SiftvaneConfig>;
   agent?: AgentConfig;
   google?: ConstructorParameters<typeof GoogleAccounts>[2];
+  /** Test transport for the Notion API. */
+  notionFetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  /** Test transport for custom webhook tools and MCP servers. */
+  toolFetch?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  directoryFetch?: (input: string | URL, init?: RequestInit) => Promise<Response>;
 }): Promise<SiftvaneRuntime> {
   const baseConfig = loadConfig();
   const config: SiftvaneConfig = {
@@ -137,6 +145,14 @@ export async function createSiftvaneApp(overrides?: {
   const ai = new AiSettings(inbox.store.sqlite, config.googleTokenKey || config.encryptionKey.toString('hex'), inbox.agent, (choice) => inbox.useAgent(choice));
   if (!overrides?.agent) ai.load();
   const platform = new PlatformService(inbox.store, dbHandle.sqlite, inbox.registry);
+  platform.tools = new ToolRegistry(inbox.store.sqlite, config.googleTokenKey || config.encryptionKey.toString('hex'), overrides?.toolFetch,
+    config.webOrigin.replace(/\/$/, '') + '/connect/callback');
+  platform.directory = new McpDirectory(inbox.store.sqlite, overrides?.directoryFetch);
+  // The app directory is indexed in the background in live mode (the first walk of the registry takes a few minutes).
+  if (config.inboxLive) void platform.directory.sync();
+  if (config.notionToken && config.notionDatabaseId) {
+    platform.liveNotion = new LiveNotionClient(config.notionToken, config.notionDatabaseId, overrides?.notionFetch);
+  }
   const behavior = new BehaviorLearner(accounts, inbox, platform, config.inboxLive ? undefined : 0);
   const missions = new MissionRunner(inbox, platform, { webOrigin: config.webOrigin, behavior });
   missions.start();

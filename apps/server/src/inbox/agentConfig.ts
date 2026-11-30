@@ -1,16 +1,19 @@
 import { siftvaneEnvironment } from '@siftvane/shared';
 
-export const agentProviders = ['gemini', 'openai', 'anthropic', 'groq', 'ollama'] as const;
+export const agentProviders = ['gemini', 'openai', 'anthropic', 'groq', 'bedrock', 'ollama'] as const;
 export type AgentProvider = typeof agentProviders[number];
 export type AgentMode = 'llm' | 'offline-smoke';
 
 const keyNames = {
   gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', groq: 'GROQ_API_KEY',
+  bedrock: 'AWS_BEARER_TOKEN_BEDROCK',
 } as const;
 
 const defaults: Record<AgentProvider, string> = {
   gemini: 'gemini-3.1-flash-lite', openai: 'gpt-4o-mini',
   anthropic: '', groq: 'openai/gpt-oss-20b', ollama: 'qwen2.5:7b',
+  // A cross-region inference profile: newer Bedrock models are invoked through one rather than the bare model ID.
+  bedrock: 'us.anthropic.claude-haiku-4-5-20251001-v1:0',
 };
 
 export interface ModelUsage {
@@ -62,9 +65,12 @@ export function resolveAgentConfig(env: NodeJS.ProcessEnv = process.env): AgentC
   const pricing = provider === 'gemini' && model.replace(/^models\//, '') === defaults.gemini
     ? { input: 0.25, output: 1.5 } : { input: null, output: null };
   const timeout = Number(env.SIFTVANE_AGENT_TIMEOUT_MS || (provider === 'ollama' ? 180_000 : 45_000));
+  const region = (env.AWS_REGION || env.AWS_DEFAULT_REGION || 'us-east-1').trim();
+  if (provider === 'bedrock' && !/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error('Invalid AWS_REGION for Amazon Bedrock.');
   return {
     mode, provider, model, key,
-    endpoint: provider === 'ollama' ? env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434' : undefined,
+    endpoint: provider === 'ollama' ? env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434'
+      : provider === 'bedrock' ? `https://bedrock-runtime.${region}.amazonaws.com` : undefined,
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? Math.min(300_000, timeout) : 45_000,
     rates: provider === 'ollama' ? { input: 0, output: 0 } : {
       input: rate(env.SIFTVANE_MODEL_INPUT_USD_PER_M, pricing.input),

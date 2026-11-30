@@ -280,7 +280,7 @@ export class LiveTarget implements InboxTarget {
     this.guard();
     signal.throwIfAborted();
     if (action.kind === 'calendar') {
-      if (action.playbook === 'meeting_booking' && action.notifyCalendarGuests && !before && action.after) {
+      if ((action.playbook === 'meeting_booking' && action.notifyCalendarGuests || action.withMeet) && !before && action.after) {
         await this.google.inviteWithMeet(action.after as InboxCalendarEvent, signal, onCreated);
       } else await this.google.write(action.target, before, action.after, signal, action.notifyCalendarGuests);
     } else if (action.kind === 'mail') {

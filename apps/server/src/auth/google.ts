@@ -21,6 +21,11 @@ const scopes = {
     'https://www.googleapis.com/auth/documents', 'https://www.googleapis.com/auth/spreadsheets',
     'https://www.googleapis.com/auth/photospicker.mediaitems.readonly'],
 } as const;
+
+/** Parallel Google API calls allowed per account and service (Gmail throttles larger bursts). */
+const maxConcurrentGoogleRequests = 6;
+/** Gmail allows ~250 quota units per user per second (a message read is 5, a thread read 10); 60 ms keeps under ~170. */
+const gmailRequestSpacingMs = Number(process.env.SIFTVANE_GMAIL_SPACING_MS ?? 60);
 export const workspaceScopes = {
   driveFile: 'https://www.googleapis.com/auth/drive.file',
   driveReadonly: 'https://www.googleapis.com/auth/drive.readonly',
@@ -152,6 +157,32 @@ export class GoogleAccounts {
   private readonly verifyIdentity: NonNullable<Options['verifyIdentity']>;
   private readonly refreshing = new Map<string, Promise<string>>();
   private readonly quota = new Map<string, { time: number; units: number }[]>();
+  /** In-flight requests per account and service. Google rejects bursts of parallel calls (403 rateLimitExceeded). */
+  private readonly inflight = new Map<string, { active: number; waiting: Array<() => void> }>();
+  /** Earliest start time of the next Gmail request per account: Gmail limits quota units per user per second. */
+  private readonly nextStart = new Map<string, number>();
+  /** When Google reports an exhausted quota, every request for that account and service waits until this time. */
+  private readonly pausedUntil = new Map<string, number>();
+
+  private async slot(account: string) {
+    const gate = this.inflight.get(account) ?? { active: 0, waiting: [] };
+    this.inflight.set(account, gate);
+    // A released slot is handed straight to the next waiter, so the limit holds without a race.
+    if (gate.active >= maxConcurrentGoogleRequests) await new Promise<void>((resolve) => gate.waiting.push(resolve));
+    else gate.active++;
+    const paused = (this.pausedUntil.get(account) ?? 0) - Date.now();
+    if (paused > 0) await new Promise<void>((resolve) => setTimeout(resolve, paused));
+    if (account.endsWith(':mail')) {
+      const start = Math.max(Date.now(), this.nextStart.get(account) ?? 0);
+      this.nextStart.set(account, start + gmailRequestSpacingMs);
+      if (start > Date.now()) await new Promise<void>((resolve) => setTimeout(resolve, start - Date.now()));
+    }
+    return () => {
+      const next = gate.waiting.shift();
+      if (next) next();
+      else gate.active--;
+    };
+  }
 
   constructor(private readonly db: DatabaseSync, private readonly config: SiftvaneConfig, options: Options = {}) {
     this.enabled = validateGoogleConfig(config);
@@ -443,14 +474,17 @@ export class GoogleAccounts {
       if (events.reduce((sum, item) => sum + item.units, cost) > 6000) throw new Error('GOOGLE_RATE_LIMIT');
       events.push({ time, units: cost });
       this.quota.set(account, events);
-      const signal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000);
       const headers = new Headers(init.headers);
       headers.set('Authorization', 'Bearer ' + token);
       if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+      const release = await this.slot(account);
+      init.signal?.throwIfAborted();
+      // The 12 s timeout starts when the request is sent, not while it waits for a slot or a quota pause.
+      const signal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000);
       const response = await this.request(url, { ...init, headers, signal, redirect: 'error' }).catch(() => {
         init.signal?.throwIfAborted();
         throw new Error('GOOGLE_API_UNAVAILABLE');
-      });
+      }).finally(release);
       if (response.status === 401 && refreshes++ === 0) {
         guard();
         token = await this.refresh(inboxId, token);
@@ -474,11 +508,19 @@ export class GoogleAccounts {
         }
         if (!reasons.has('userRateLimitExceeded') && !reasons.has('rateLimitExceeded')) throw new Error('GOOGLE_ACCESS_DENIED');
       } else if (response.status !== 429) return response;
-      if (attempts >= 2) throw new Error('GOOGLE_RATE_LIMIT');
+      // A per-minute quota resets within a minute: pause the whole account and service (so parallel calls stop adding
+      // rejected, still-counted requests) and retry, instead of failing the run after a few short retries.
+      const perMinute = /per minute/i.test(await response.clone().text().catch(() => ''));
+      if (attempts >= (perMinute ? 3 : 4)) throw new Error('GOOGLE_RATE_LIMIT');
       const after = response.headers.get('retry-after');
-      const delay = after && /^\d+$/.test(after) ? Number(after) * 1000 : 200 * 2 ** attempts;
-      if (delay > 5000) throw new Error('GOOGLE_RATE_LIMIT');
-      await new Promise<void>((resolve) => setTimeout(resolve, delay + Math.floor(Math.random() * 100)));
+      const quotaWait = Number(process.env.SIFTVANE_GOOGLE_QUOTA_WAIT_MS ?? 20_000);
+      const delay = after && /^\d+$/.test(after) ? Number(after) * 1000 : perMinute ? quotaWait * (attempts + 1) : 500 * 2 ** attempts;
+      if (delay > 60_000) throw new Error('GOOGLE_RATE_LIMIT');
+      this.pausedUntil.set(account, Math.max(this.pausedUntil.get(account) ?? 0, Date.now() + delay));
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, delay + Math.floor(Math.random() * 250));
+        init.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(init.signal!.reason); }, { once: true });
+      });
       attempts++;
     }
   }
