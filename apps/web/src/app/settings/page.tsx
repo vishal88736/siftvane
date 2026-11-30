@@ -12,17 +12,10 @@ import { AppsPointer } from '../../components/CustomTools';
 import { Skills } from '../../components/Skills';
 import { GoogleConnect } from '../../components/GoogleConnect';
 import { InboxTokenList } from '../../components/InboxTokenList';
+import { useConnections } from '../../components/useConnections';
 import { actionsGranted, authRequest, connectionStatus, GoogleAccountBar, useGoogleSession } from '../../components/GoogleSession';
 
-const choices = [
-  ['mail:read', 'Read mail and threads'], ['attachment:extract', 'Extract attachment text'],
-  ['mail:draft', 'Request drafts'], ['mail:send', 'Request or send policy-allowed mail'],
-  ['mail:label', 'Label matching mail in agent workflows'],
-  ['calendar:propose', 'Read or propose calendar changes'],
-  ['agent:manage', 'Create, switch, and inspect persistent agents'], ['workspace:read', 'Find and read Drive files, Docs, and Sheets (read-only)'],
-  ['workspace:write', 'Write Drive folders/files, Docs, and Sheets'],
-  ['photos:read', 'Search and extract receipt photos (read-only)'],
-] as const;
+/** Token scopes come from the server (GET /api/inbox/platform/connections): the scopes it defines and offers, with their descriptions. */
 
 function McpConnection({ endpoint }: { endpoint: string }) {
   const [copyStatus, setCopyStatus] = useState('');
@@ -40,6 +33,8 @@ function McpConnection({ endpoint }: { endpoint: string }) {
 }
 
 export default function SettingsPage() {
+  const connections = useConnections();
+  const choices = (connections?.mcp_scopes ?? []).filter((entry) => entry.offered).map((entry) => [entry.scope, entry.description] as const);
   const { session, refresh, accountError } = useGoogleSession();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');

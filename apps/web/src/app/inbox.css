@@ -179,6 +179,9 @@
 .inbox-notice, .inbox-error { border: 1px solid var(--border-hairline); border-radius: 8px; padding: 9px 10px; font-size: 13px; }
 .inbox-error { background: var(--accent-block-bg); color: var(--accent-block-text) !important; }
 .inbox-notice { background: var(--accent-allow-bg); color: var(--accent-allow-text); }
+.inbox-agent-alerts { display: grid; gap: 6px; }
+.inbox-agent-alerts .inbox-error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.inbox-agent-alert-actions { display: inline-flex; gap: 6px; margin-left: auto; }
 
 @media (max-width: 1060px) {
   .inbox-layout { grid-template-columns: 194px minmax(0, 1fr); }
@@ -336,12 +339,12 @@
 .agent-create { display: grid; gap: var(--space-xs); }
 .agent-create label { font-size: 12px; color: var(--text-secondary); }
 .agent-create button { justify-self: start; }
-.agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--space-sm); }
+.agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: var(--space-sm); }
 .agent-card {
-  display: grid; gap: 10px; align-content: start; padding: 14px; border-radius: 12px;
+  display: grid; gap: 10px; align-content: start; min-width: 0; padding: 14px; border-radius: 12px;
   border: 1px solid var(--border-hairline); background: var(--bg-canvas);
 }
-.agent-card[data-active='true'] { border-color: var(--accent-allow-text); box-shadow: 0 0 0 1px var(--accent-allow-text) inset; }
+.agent-card[data-active='true'] { grid-column: 1 / -1; border-color: var(--accent-allow-text); box-shadow: 0 0 0 1px var(--accent-allow-text) inset; }
 .agent-card header { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .agent-card header strong { margin-right: auto; font-size: 14px; }
 .agent-card blockquote {
@@ -356,7 +359,38 @@
   display: inline-flex; align-items: center; gap: var(--space-2xs); padding: var(--space-3xs) 7px; border-radius: 6px;
   font-size: 11px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); white-space: nowrap;
 }
-.agent-plan { margin: var(--space-xs) 0 0; padding-left: 18px; display: grid; gap: 5px; font-size: 12px; color: var(--text-secondary); }
+.agent-workflow { min-width: 0; border: 1px solid var(--border-hairline); border-radius: 10px; background: var(--bg-surface); }
+.agent-workflow summary {
+  display: flex; gap: 8px; align-items: center; padding: 10px 12px; cursor: pointer; font-size: 13px; font-weight: 600;
+}
+.agent-workflow summary::-webkit-details-marker { display: none; }
+.agent-workflow summary::after {
+  content: ''; width: 5px; height: 5px; border: solid var(--text-secondary); border-width: 0 1px 1px 0; transform: rotate(45deg);
+}
+.agent-workflow[open] summary::after { transform: rotate(225deg); }
+.agent-workflow summary span { margin-inline-start: auto; color: var(--text-secondary); font-size: 11px; font-weight: 500; }
+.workflow-scroll {
+  max-height: 560px; overflow: auto; border-top: 1px solid var(--border-hairline); border-radius: 0 0 10px 10px;
+  background: radial-gradient(var(--border-hairline) 1px, transparent 1px) 0 0 / 14px 14px, var(--bg-elevated);
+}
+.workflow-canvas { position: relative; margin-inline: auto; }
+.workflow-edge { color: var(--text-muted); pointer-events: none; }
+.workflow-edge i, .workflow-edge svg { position: absolute; }
+.workflow-edge i { background: currentColor; }
+.workflow-nodes { list-style: none; margin: 0; padding: 0; }
+.workflow-node {
+  position: absolute; display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  border: 1px solid var(--border-hairline); border-radius: 10px; padding: 10px 12px;
+  background: var(--bg-canvas); box-shadow: 0 1px 3px rgb(0 0 0 / 8%); overflow: hidden;
+}
+.workflow-node[data-service='trigger'] { background: var(--accent-allow-bg); border-color: var(--accent-allow-text); }
+.workflow-node-category { display: flex; align-items: center; gap: 6px; color: var(--accent-allow-text); font-size: 11px; font-weight: 600; }
+.workflow-node-category svg { flex: none; }
+.workflow-node strong {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden;
+  font-size: 13px; line-height: 1.3; overflow-wrap: anywhere;
+}
+.workflow-node-note { font-size: 11px; color: var(--text-secondary); }
 .agent-artifacts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 .agent-artifact {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: var(--space-sm);
@@ -403,7 +437,6 @@
 .agent-log-when { white-space: nowrap; }
 .agent-timeline[data-layout='columns'] { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 
-.agent-reasoning { margin: var(--space-xs) 0 0; padding: var(--space-xs) 10px; border-radius: 8px; background: var(--bg-elevated); font-size: 12px; font-style: italic; }
 
 /* ------------------------------ Recipes ("muscle memory") ------------------------------ */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -1028,3 +1061,6 @@
 .app-tab[aria-selected='true'] { background: var(--color-paper-2); color: var(--color-ink); box-shadow: inset 0 0 0 var(--rule-hair) var(--color-rule-2); }
 .app-group { display: grid; gap: var(--space-sm); }
 .app-group-head { font-family: var(--font-display); font-weight: 400; font-size: var(--text-xl); letter-spacing: var(--tracking-display); line-height: 1.05; }
+/* App icons inside chips and log rows */
+.agent-services .app-icon, .agent-chip .app-icon { width: 16px; height: 16px; border-radius: 4px; font-size: var(--text-xs); box-shadow: none; }
+.agent-services .app-icon img, .agent-chip .app-icon img { padding: 1px; }

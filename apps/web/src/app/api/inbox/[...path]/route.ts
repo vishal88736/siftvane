@@ -8,7 +8,7 @@ const allowed = [
   /^briefing(?:\/[a-f\d-]{36})?$/, /^runs(?:\/[a-f\d-]{36}\/(?:trace|rollback))?$/,
   /^approvals(?:\/approval_[a-f\d]{24}_v\d+)?$/, /^sandbox-mail\/[a-zA-Z0-9_-]{1,250}$/,
   /^connection$/, /^policy$/, /^events$/, /^kill-switch$/,
-  /^platform\/(?:me|agents|switches|logs|artifacts|business-profile|behavior|behavior\/rebuild|ai-provider|ai-provider\/test)$/,
+  /^platform\/(?:me|agents|switches|logs|artifacts|connections|business-profile|behavior|behavior\/rebuild|ai-provider|ai-provider\/test)$/,
   /^platform\/(?:personal-rules|knowledge|knowledge\/learn|tools)$/, /^platform\/tools\/(?:directory|connect|sign-in\/finish)$/, /^platform\/tools\/[a-f\d-]{36}\/(?:sign-in|abilities)$/, /^platform\/(?:knowledge|tools)\/[a-f\d-]{36}$/, /^platform\/tools\/[a-f\d-]{36}\/test$/,
   /^platform\/skills(?:\/build|\/export)?$/, /^platform\/skills\/[a-f\d-]{36}\/download$/,
   /^platform\/agents\/[a-f\d-]{36}\/(?:switch|pause|resume|cancel|autonomy)$/, /^platform\/artifacts\/[a-f\d-]{36}$/,

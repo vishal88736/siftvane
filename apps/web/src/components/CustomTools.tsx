@@ -10,7 +10,7 @@ type Approval = { mode: 'never' | 'always' | 'above'; field: string | null; limi
 type Tool = { id: string; kind: 'webhook' | 'mcp'; name: string; description: string; url: string; fields: Field[]; header_name: string | null;
   has_secret: boolean; enabled: boolean; approval: Approval; auth: 'none' | 'header' | 'oauth' | 'oauth_pending';
   app: { title: string; icon: string | null; website: string | null; directory_id: string } | null };
-type Ability = { name: string; title: string; description: string };
+type Ability = { name: string; title: string; description: string; needs_approval?: boolean };
 type BuiltIn = { name: string; args: string; description: string };
 type Draft = { id?: string; kind: 'webhook' | 'mcp'; name: string; description: string; url: string; fields: Field[]; header_name: string; secret: string;
   clear_secret: boolean; enabled: boolean; has_secret: boolean; approval_mode: Approval['mode']; approval_field: string; approval_limit: string };
@@ -109,12 +109,15 @@ export function CustomTools() {
           {tool.auth === 'oauth_pending' ? 'Sign-in needed' : !tool.enabled ? 'Off' : tool.auth === 'oauth' ? 'Signed in' : tool.auth === 'header' ? 'Key stored' : 'Active'}</span></div>
       <div>
         <p>{tool.description}</p><small>{tool.url}{tool.has_secret ? ' · secret stored' : ''}{tool.approval.mode === 'always' ? ' · always asks you'
-          : tool.approval.mode === 'above' ? ` · asks you when ${tool.approval.field} > ${tool.approval.limit}` : ' · runs automatically'}{tool.fields.length ? ' · fields: ' + tool.fields.map((field) => field.name).join(', ') : ''}</small></div>
+          : tool.approval.mode === 'above' ? ` · asks you when ${tool.approval.field} > ${tool.approval.limit}`
+          : tool.kind === 'mcp' ? ' · runs automatically, except tools the app marks as changing data' : ' · runs automatically'}{tool.fields.length ? ' · fields: ' + tool.fields.map((field) => field.name).join(', ') : ''}</small></div>
       <details className="tool-abilities" onToggle={(event) => { if ((event.target as HTMLDetailsElement).open) void loadAbilities(tool); }}>
         <summary>What the agent can do with it</summary>
         {abilities[tool.id] === undefined ? <p className="block-note">Asking the app…</p>
           : typeof abilities[tool.id] === 'string' ? <p className="block-note">{abilities[tool.id] as string}</p>
-          : <ul>{(abilities[tool.id] as Ability[]).map((entry) => <li key={entry.name}><code>{entry.name}</code>{entry.description ? ` ${entry.description}` : ''}</li>)}</ul>}
+          : <ul>{(abilities[tool.id] as Ability[]).map((entry) => <li key={entry.name}><code>{entry.name}</code>{entry.needs_approval &&
+            <> <span className="inbox-tag" data-tone="amber" title="The app marks this tool as changing data, so every call waits for your approval.">waits for your approval</span></>}
+            {entry.description ? ` ${entry.description}` : ''}</li>)}</ul>}
       </details>
       <div className="inbox-actions">
         {tool.auth === 'oauth_pending' && <button type="button" className="inbox-button" data-tone="primary" disabled={busy} onClick={() => void signIn(tool)}>

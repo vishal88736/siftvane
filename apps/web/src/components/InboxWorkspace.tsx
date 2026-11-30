@@ -12,7 +12,7 @@ import { SiftvaneMark } from './SiftvaneMark';
 import { useTheme } from './ThemeContext';
 import { GoogleAccountBar, useGoogleSession } from './GoogleSession';
 import { ThreadExecutionStack } from './ThreadExecutionStack';
-import { AgentSwitcherBar, AgentsView, usePlatformData } from './AgentConsole';
+import { AgentFailureAlerts, AgentSwitcherBar, AgentsView, usePlatformData } from './AgentConsole';
 import { RecipesView } from './RecipeConsole';
 import { PolicyEditor, policyChanges } from './PolicyEditor';
 import { HomeView } from './HomeView';
@@ -540,6 +540,7 @@ export function InboxWorkspace() {
         <button className="inbox-button" data-tone="primary" type="submit" disabled={busy || !resumeReason.trim()}>Resume operations</button>
         <button type="button" className="inbox-button" onClick={() => setShowResume(false)}>Cancel</button>
       </form>}
+      <AgentFailureAlerts data={platformData} />
       {error && <div className="inbox-error" role="alert">{error}</div>}
       {notice && <div className="inbox-notice" role="status">{notice}</div>}
       {view === 'home' ? <HomeView data={platformData} session={session} waiting={data?.needs_attention.length ?? 0}

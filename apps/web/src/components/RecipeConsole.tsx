@@ -441,12 +441,12 @@ export function RecipesView({ data, revision, onTrace, onError }: {
           {!ready.length && <option value="">No agent is ready yet</option>}
           {ready.map((entry) => <option key={entry.agent_id} value={entry.agent_id}>{entry.name}{taught.has(entry.agent_id) ? ' (already has a recipe)' : ''}</option>)}
         </select></label>
-        <label>Recipe name (optional)<input value={teachName} maxLength={80} placeholder={agentNames.get(teachFrom) ?? 'Billing tracker'}
+        <label>Recipe name (optional)<input value={teachName} maxLength={80} placeholder={agentNames.get(teachFrom) ?? 'Named after the agent'}
           onChange={(event) => setTeachName(event.target.value)} /></label>
         <button type="submit" className="inbox-button" data-tone="primary" disabled={busy || !teachFrom} data-testid="teach-recipe"><GraduationCap size={15} /> Teach recipe</button>
       </form>
       {!ready.length && <p className="recipe-hint">{learnable.length ? 'Agents can be taught after they finish a run with a step-by-step plan. ' : ''}
-        Create an agent in <a className="inbox-text-link" href="#agents">Agents &amp; Activity</a>, for example “Put billing emails in a sheet with the amount and due date”, let it run once, then teach it here.</p>}
+        Create an agent in <a className="inbox-text-link" href="#agents">Agents &amp; Activity</a>, let it handle a few emails the way you want, then teach it here.</p>}
       {blocked.length > 0 && ready.length > 0 && <details><summary>{blocked.length} agent{blocked.length > 1 ? 's' : ''} can&apos;t be taught yet</summary>
         <ul className="recipe-blocked">{blocked.map((entry) => <li key={entry.agent_id}><strong>{entry.name}</strong> — {entry.reason}</li>)}</ul></details>}
     </section>
